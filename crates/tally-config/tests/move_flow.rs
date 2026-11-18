@@ -65,6 +65,42 @@ fn fast_http() -> HttpOptions {
     }
 }
 
+/// 연결 단계 실패(요청 본문이 나가기 전)인지.
+///
+/// 꺼진 가짜 탈리(닫힌 루프백 포트)에 연결하면 맥·리눅스는 거부(RST)를 곧바로 알려
+/// `ConnectFailed`가 된다. 윈도우는 거부를 받고도 SYN을 다시 보내 약 2초 뒤에야 실패를 알리므로,
+/// 시험의 연결 시간 제한(500ms)이 먼저 끝나 `ConnectTimeout`이 된다. 실제 탈리가 꺼져 있으면
+/// 대개 거부조차 오지 않아 어느 OS든 시간 초과다. 어느 쪽이든 "요청이 나가지 않은 연결 단계 실패"로
+/// 같은 의미이고(다시 시도·되돌리기 판단이 같다) 사용자에게 보이는 문구만 다르다. 그래서 사유는 둘 다
+/// 받고, `request_sent`와 상태는 따로 엄격히 본다.
+fn is_connect_stage_failure(reason: &FailureReason) -> bool {
+    matches!(
+        reason,
+        FailureReason::ConnectFailed { .. } | FailureReason::ConnectTimeout
+    )
+}
+
+/// 상태가 연결 단계 실패이고 `request_sent`가 기대와 같은지 확인한다.
+#[track_caller]
+fn assert_connect_stage_failed(status: &MoveStatus, expected_request_sent: bool) {
+    match status {
+        MoveStatus::Failed {
+            reason,
+            request_sent,
+        } => {
+            assert!(
+                is_connect_stage_failure(reason),
+                "연결 단계 실패가 아닙니다: {status:?}"
+            );
+            assert_eq!(
+                *request_sent, expected_request_sent,
+                "request_sent가 기대와 다릅니다: {status:?}"
+            );
+        }
+        other => panic!("실패 상태가 아닙니다: {other:?}"),
+    }
+}
+
 struct World {
     tallies: Vec<FakeTally>,
     mover: Mover,
@@ -250,10 +286,11 @@ async fn powered_off_tally_is_a_read_failure() {
         .await;
     assert_eq!(plan.entries()[0].readiness(), Readiness::Ready);
     assert_eq!(plan.entries()[1].readiness(), Readiness::ReadFailed);
-    assert!(matches!(
-        plan.entries()[1].read_error(),
-        Some(FailureReason::ConnectFailed { .. })
-    ));
+    let read_error = plan.entries()[1].read_error();
+    assert!(
+        read_error.is_some_and(is_connect_stage_failure),
+        "{read_error:?}"
+    );
 }
 
 #[tokio::test]
@@ -737,17 +774,9 @@ async fn a_request_that_may_have_reached_the_tally_stays_flagged_after_a_failed_
     // 탈리가 실제로는 저장하고 새 주소로 떠났다면, 다시 보낼 때 옛 주소에서는 연결이 안 된다.
     world.tally(1).stop().await;
     let second = session.send_trial(0).await.unwrap();
-    assert!(
-        matches!(
-            second.status,
-            MoveStatus::Failed {
-                reason: FailureReason::ConnectFailed { .. },
-                request_sent: true
-            }
-        ),
-        "{:?}",
-        second.status
-    );
+    // 이번 시도는 연결 단계에서 실패해 아무것도 보내지 않았지만, 앞선 시도에서 나갔을 수 있다는
+    // 사실은 남는다(연결 거부든 시간 초과든 같다).
+    assert_connect_stage_failed(&second.status, true);
     // 백업에서도 되돌리기 대상으로 남는다.
     let record = world.mover.backups().load(session.backup_id()).unwrap();
     assert_eq!(record.possibly_applied(), vec![0]);
@@ -767,13 +796,8 @@ async fn refused_connection_fails_without_sending_and_405_is_a_failure() {
     // 미리보기 뒤에 1번 탈리 전원이 꺼졌다.
     world.tally(1).stop().await;
     let state = session.send_trial(0).await.unwrap();
-    assert!(matches!(
-        state.status,
-        MoveStatus::Failed {
-            reason: FailureReason::ConnectFailed { .. },
-            request_sent: false
-        }
-    ));
+    assert_connect_stage_failed(&state.status, false);
+    assert!(world.tally(1).lock().posts.is_empty());
     let record = world.mover.backups().load(session.backup_id()).unwrap();
     assert!(record.possibly_applied().is_empty());
 
@@ -1390,13 +1414,7 @@ async fn dropped_send_still_runs_the_step_to_the_end() {
         }
     );
     // 탈리가 떠난 뒤 다시 보내다 연결에 실패해도 "나갔을 수 있음"은 유지된다.
-    assert!(matches!(
-        retry.status,
-        MoveStatus::Failed {
-            reason: FailureReason::ConnectFailed { .. },
-            request_sent: true
-        }
-    ));
+    assert_connect_stage_failed(&retry.status, true);
     let record = world.mover.backups().load(session.backup_id()).unwrap();
     assert_eq!(record.possibly_applied(), vec![0, 1]);
     // 세션은 백업을 쓸 때마다 개정 번호를 올린다: 1번(2회) + 2번(2회) + 1번 재시도(2회).
