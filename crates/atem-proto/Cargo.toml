@@ -1,0 +1,12 @@
+[package]
+name = "atem-proto"
+description = "ATEM UDP 9910 패킷 인코딩/디코딩 (순수 함수, I/O 없음)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

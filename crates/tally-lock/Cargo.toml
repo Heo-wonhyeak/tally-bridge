@@ -1,0 +1,13 @@
+[package]
+name = "tallybridge-tally-lock"
+description = "TallyBridge: 탈리 주소별 HTTP 요청 잠금(엔진과 장소 이동이 함께 쓴다)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio.workspace = true

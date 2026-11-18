@@ -1,0 +1,27 @@
+[package]
+name = "tallybridge-sim"
+description = "TallyBridge 시뮬레이터: fake-atem, fake-tally, 지연 측정 bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tallysim"
+path = "src/main.rs"
+
+[dependencies]
+atem-proto.workspace = true
+tallybridge-engine.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+mdns-sd.workspace = true

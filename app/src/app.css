@@ -1,0 +1,613 @@
+/* 색은 상태를 뜻한다: 빨강 = 송출/오류, 초록 = 프리뷰/정상, 회색 = 대기, 노랑 = 경고. 장식용 색은 쓰지 않는다. */
+:root {
+  color-scheme: light;
+  --bg: #f5f5f3;
+  --panel: #ffffff;
+  --side: #ebebe8;
+  --hover: #dededa;
+  --line: #d6d6d1;
+  --line-strong: #b9b9b3;
+  --text: #1b1c1e;
+  --sub: #5a5d63;
+  --strong-bg: #1b1c1e;
+  --strong-fg: #ffffff;
+  --red: #cf2a20;
+  --red-bg: #fde5e2;
+  --red-text: #a11d15;
+  --green: #1b8f44;
+  --green-bg: #e2f4e8;
+  --green-text: #136a32;
+  --gray: #8b8e94;
+  --gray-bg: #ececea;
+  --idle-text: #55585e;
+  --yellow-bg: #fff3c4;
+  --yellow-line: #d9a900;
+  --yellow-text: #6f5500;
+  --info-bg: #e8eef8;
+  --info-line: #9db5dc;
+  --accent: #1a56b0;
+  --accent-hover: #164a98;
+  --field: #ffffff;
+  --notice: #f0f0ed;
+  --overlay: rgba(15, 16, 18, 0.5);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #1a1b1e;
+    --panel: #24262a;
+    --side: #202226;
+    --hover: #2e3035;
+    --line: #383b40;
+    --line-strong: #52565c;
+    --text: #ececea;
+    --sub: #a5a8ae;
+    --strong-bg: #ececea;
+    --strong-fg: #1a1b1e;
+    --red: #e5483d;
+    --red-bg: #40201d;
+    --red-text: #ff9a91;
+    --green: #2fb362;
+    --green-bg: #1b3826;
+    --green-text: #7fdca0;
+    --gray: #7d8087;
+    --gray-bg: #303237;
+    --idle-text: #b3b6bc;
+    --yellow-bg: #3d3410;
+    --yellow-line: #c9a227;
+    --yellow-text: #f0d470;
+    --info-bg: #1f2c40;
+    --info-line: #44618f;
+    --accent: #4a8be0;
+    --accent-hover: #5c98e8;
+    --field: #1f2125;
+    --notice: #2b2d31;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #1a1b1e;
+  --panel: #24262a;
+  --side: #202226;
+  --hover: #2e3035;
+  --line: #383b40;
+  --line-strong: #52565c;
+  --text: #ececea;
+  --sub: #a5a8ae;
+  --strong-bg: #ececea;
+  --strong-fg: #1a1b1e;
+  --red: #e5483d;
+  --red-bg: #40201d;
+  --red-text: #ff9a91;
+  --green: #2fb362;
+  --green-bg: #1b3826;
+  --green-text: #7fdca0;
+  --gray: #7d8087;
+  --gray-bg: #303237;
+  --idle-text: #b3b6bc;
+  --yellow-bg: #3d3410;
+  --yellow-line: #c9a227;
+  --yellow-text: #f0d470;
+  --info-bg: #1f2c40;
+  --info-line: #44618f;
+  --accent: #4a8be0;
+  --accent-hover: #5c98e8;
+  --field: #1f2125;
+  --notice: #2b2d31;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", "맑은 고딕", "Segoe UI", sans-serif;
+  font-size: 15px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+
+#app {
+  height: 100%;
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+h1 {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+h2 {
+  margin: 28px 0 12px;
+  font-size: 17px;
+  font-weight: 700;
+}
+
+p {
+  margin: 0 0 12px;
+}
+
+.lead {
+  margin: 4px 0 20px;
+  color: var(--sub);
+}
+
+.sub {
+  color: var(--sub);
+}
+
+.small {
+  font-size: 13px;
+}
+
+.strong {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 20px 24px;
+}
+
+.panel + .panel {
+  margin-top: 16px;
+}
+
+.panel.table {
+  padding: 8px 12px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.spread {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.btn {
+  background: var(--field);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  padding: 8px 16px;
+  cursor: pointer;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.btn:hover {
+  background: var(--hover);
+}
+
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.btn.primary:hover {
+  background: var(--accent-hover);
+}
+
+.btn.danger {
+  background: var(--red);
+  border-color: var(--red);
+  color: #fff;
+}
+
+.btn.big {
+  padding: 12px 22px;
+  font-size: 16px;
+}
+
+.btn.slim {
+  padding: 5px 12px;
+  font-size: 14px;
+}
+
+.btn:disabled {
+  background: var(--gray-bg);
+  border-color: var(--line);
+  color: var(--gray);
+  cursor: not-allowed;
+}
+
+.link {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.seg button {
+  background: var(--field);
+  border: 0;
+  padding: 6px 14px;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.seg button + button {
+  border-left: 1px solid var(--line-strong);
+}
+
+.seg button.on {
+  background: var(--strong-bg);
+  color: var(--strong-fg);
+}
+
+input[type="text"],
+input[type="password"],
+input[type="number"],
+select {
+  background: var(--field);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+/* 상태 표시: 색 점 + 글자 */
+.state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 700;
+}
+
+.state::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--gray);
+}
+
+.state.ok {
+  color: var(--green-text);
+}
+
+.state.ok::before {
+  background: var(--green);
+}
+
+.state.bad {
+  color: var(--red-text);
+}
+
+.state.bad::before {
+  background: var(--red);
+}
+
+.state.warn {
+  color: var(--yellow-text);
+}
+
+.state.warn::before {
+  background: var(--yellow-line);
+}
+
+.state.idle {
+  color: var(--sub);
+}
+
+.banner {
+  border-radius: 8px;
+  padding: 12px 18px;
+  margin-bottom: 12px;
+  border: 1px solid;
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.banner .t {
+  font-weight: 700;
+  font-size: 16px;
+}
+
+.banner .actions-side {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex: none;
+}
+
+.banner.red {
+  background: var(--red-bg);
+  border-color: var(--red);
+}
+
+.banner.red .t {
+  color: var(--red-text);
+}
+
+.banner.yellow {
+  background: var(--yellow-bg);
+  border-color: var(--yellow-line);
+}
+
+.banner.info {
+  background: var(--info-bg);
+  border-color: var(--info-line);
+}
+
+.banner.huge .t {
+  font-size: 30px;
+  line-height: 1.25;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th {
+  text-align: left;
+  font-size: 13px;
+  color: var(--sub);
+  font-weight: 600;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line-strong);
+  white-space: nowrap;
+}
+
+td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+
+tr:last-child td {
+  border-bottom: 0;
+}
+
+td.num {
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.tag {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 1px 8px;
+  border-radius: 3px;
+  background: var(--gray-bg);
+  color: var(--idle-text);
+}
+
+.tag.err {
+  background: var(--red-bg);
+  color: var(--red-text);
+}
+
+.tag.warn {
+  background: var(--yellow-bg);
+  color: var(--yellow-text);
+}
+
+.tag.ok {
+  background: var(--green-bg);
+  color: var(--green-text);
+}
+
+.choice {
+  display: flex;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  cursor: pointer;
+}
+
+.choice + .choice {
+  margin-top: 10px;
+}
+
+.choice.on {
+  border-color: var(--strong-bg);
+  box-shadow: inset 0 0 0 1px var(--strong-bg);
+}
+
+.choice b {
+  display: block;
+}
+
+.field {
+  margin-bottom: 14px;
+}
+
+.field > label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.field input[type="text"],
+.field input[type="password"],
+.field input[type="number"],
+.field select {
+  width: 100%;
+}
+
+.field .hint {
+  font-size: 13px;
+  color: var(--sub);
+  margin-top: 4px;
+}
+
+.two {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 20px;
+}
+
+.actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 20px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.notice {
+  background: var(--notice);
+  border-radius: 6px;
+  padding: 12px 16px;
+}
+
+.result-line {
+  font-size: 20px;
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chip {
+  min-width: 44px;
+  padding: 7px 0;
+  text-align: center;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--field);
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.chip.on {
+  background: var(--strong-bg);
+  border-color: var(--strong-bg);
+  color: var(--strong-fg);
+}
+
+.overlay {
+  position: fixed;
+  inset: 0;
+  background: var(--overlay);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 20;
+}
+
+.dialog {
+  background: var(--panel);
+  border-radius: 10px;
+  padding: 24px 28px;
+  width: 520px;
+  max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 64px);
+  overflow-y: auto;
+  border: 1px solid var(--line-strong);
+}
+
+.dialog.wide {
+  width: 760px;
+}
+
+.dialog h3 {
+  margin: 0 0 12px;
+  font-size: 19px;
+}
+
+.dialog .actions {
+  justify-content: flex-end;
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  background: var(--strong-bg);
+  color: var(--strong-fg);
+  padding: 10px 18px;
+  border-radius: 6px;
+  z-index: 40;
+  font-weight: 600;
+  max-width: 80vw;
+}
+
+.steps {
+  display: flex;
+  margin: 0 0 20px;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--panel);
+}
+
+.steps li {
+  flex: 1;
+  padding: 9px 10px;
+  font-size: 13px;
+  color: var(--gray);
+  border-right: 1px solid var(--line);
+  text-align: center;
+}
+
+.steps li:last-child {
+  border-right: 0;
+}
+
+.steps li.done {
+  color: var(--text);
+}
+
+.steps li.now {
+  background: var(--strong-bg);
+  color: var(--strong-fg);
+  font-weight: 700;
+}
+
+.bigvalue {
+  font-size: 44px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}

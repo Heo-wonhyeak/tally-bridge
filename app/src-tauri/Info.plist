@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>같은 네트워크의 ATEM 스위처를 찾고, 탈리 라이트에 방송 신호를 전달하려면 로컬 네트워크 접근이 필요합니다.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_switcher_ctrl._udp</string>
+		<string>_blackmagic._tcp</string>
+	</array>
+</dict>
+</plist>

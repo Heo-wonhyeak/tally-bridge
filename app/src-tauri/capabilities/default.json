@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "메인 창이 쓰는 권한. 화면은 앱 명령(invoke)과 이벤트 수신만 쓴다. 파일 대화상자·클립보드·폴더 열기는 러스트 쪽에서만 부른다.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
