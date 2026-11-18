@@ -1,0 +1,126 @@
+name: build
+
+# 윈도우 빌드는 수동 실행(workflow_dispatch)과 v* 태그에서 돈다.
+# 맥 빌드는 비공개 저장소의 macOS 실행 시간 비용이 커서 기본으로 돌지 않는다.
+# 수동 실행 때 build_macos 를 켰을 때만 돈다(평소에는 로컬에서 만든다).
+on:
+  workflow_dispatch:
+    inputs:
+      build_macos:
+        description: "맥 빌드도 실행(macOS 실행 시간 비용 큼)"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: windows (test + NSIS + portable)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Rust 툴체인 설치(rust-toolchain.toml)
+        shell: bash
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --target x86_64-pc-windows-msvc
+          rustup show active-toolchain
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: 프런트엔드 의존성
+        working-directory: app
+        run: npm ci
+
+      - name: cargo test --workspace
+        run: cargo test --workspace
+
+      - name: 앱 빌드(Tauri, NSIS)
+        working-directory: app
+        run: npx tauri build --bundles nsis
+
+      - name: 산출물 모으기
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp target/release/bundle/nsis/*.exe out/
+          if [ -f target/release/TallyBridge.exe ]; then
+            cp target/release/TallyBridge.exe out/TallyBridge.exe
+          else
+            cp target/release/tallybridge-app.exe out/TallyBridge.exe
+          fi
+          ls -l out
+          sha256sum out/* | tee out/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: TallyBridge-windows-x64
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  macos:
+    name: macos (수동, universal .app + .dmg)
+    if: github.event_name == 'workflow_dispatch' && inputs.build_macos
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Rust 툴체인 설치(universal)
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --target aarch64-apple-darwin --target x86_64-apple-darwin
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: 프런트엔드 의존성
+        working-directory: app
+        run: npm ci
+
+      - name: 앱 빌드(Tauri, universal)
+        working-directory: app
+        run: npx tauri build --target universal-apple-darwin --bundles app,dmg
+
+      - name: 산출물 모으기
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          B=target/universal-apple-darwin/release/bundle
+          cp "$B"/dmg/*.dmg out/
+          ditto -c -k --keepParent "$B/macos/TallyBridge.app" out/TallyBridge-mac-universal.app.zip
+          ls -l out
+          shasum -a 256 out/* | tee out/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: TallyBridge-macos-universal
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
