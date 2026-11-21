@@ -243,7 +243,7 @@ async function flow() {
   await click("닫기");
 
   // 9910 바인드 실패: 이 PC에 없는 주소에 바인드하게 해서 실패 상태를 만든다(TEST-NET 주소, 밖으로 나가는 것 없음).
-  await api.setBind("192.0.2.1");
+  await api.setBind("192.0.2.1", (await api.snapshot()).server.requested_bind_ip ?? (await api.snapshot()).server.bind_ip);
   const failed = await waitFor("바인드 실패", () => snap().server.socket.state === "bind_failed");
   await check("바인드 실패 안내", failed && text().includes("탈리 접속을 받을 수 없습니다"));
   await shot("11-network-bind-failed", "탈리 포트를 열 수 없을 때 원인과 조치(이 PC에 없는 주소로 바인드)");
@@ -254,7 +254,7 @@ async function flow() {
     await shot("05-main-warnings-open", "메인: 경고 띠를 펼친 상태(급한 순서)");
     await click("접기");
   }
-  await api.setBind("0.0.0.0");
+  await api.setBind("0.0.0.0", (await api.snapshot()).server.requested_bind_ip ?? (await api.snapshot()).server.bind_ip);
   await waitFor("바인드 복구", () => snap().server.socket.state === "listening");
   await waitFor("탈리 재접속", () => snap().server.devices.filter((d) => d.active_sessions > 0 && d.tally_no).length >= 2, 20000);
 
@@ -453,7 +453,7 @@ async function flow() {
   let dhcpJob = await api.startMove(dhcp.id, movers);
   dhcpJob = await api.sendTrial(0);
   dhcpJob = await api.confirmTrial();
-  dhcpJob = await api.sendRest();
+  dhcpJob = await api.sendRest(Date.now());
   await check("R6 준비: DHCP 장소로 2대 이동 수락", dhcpJob.states.filter((s) => s.state === "accepted").length === 2, JSON.stringify(dhcpJob.states.map((s) => s.state)));
   await api.closeJob();
   app.setJob(null);

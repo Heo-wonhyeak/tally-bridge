@@ -93,6 +93,12 @@ async fn run(app: AppHandle, core: Arc<Core>) {
                 }
                 if last_watch.is_none_or(|at| at.elapsed() >= WATCH_REFRESH) {
                     core.handle.set_address_watch(&watch_list(&core));
+                    // 받는 PC에 보낼 카메라 이름(지금 장비의 별칭)도 같은 주기로 맞춘다.
+                    let view = core.ui_view(&core.handle.snapshot());
+                    core.handle.set_link_labels(
+                        view.device_key.as_deref(),
+                        &crate::commands::link_labels(&view),
+                    );
                     last_watch = Some(Instant::now());
                 }
             }

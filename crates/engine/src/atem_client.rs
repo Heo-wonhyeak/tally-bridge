@@ -91,6 +91,8 @@ impl AtemShared {
 
 /// 제품명을 알았을 때 부르는 함수.
 pub(crate) type IdentifiedFn = Arc<dyn Fn(&str, AtemTarget) + Send + Sync>;
+/// 초기 동기화를 마쳐 송출을 시작했을 때(연결됨) 부른다.
+pub(crate) type ConnectedFn = Arc<dyn Fn(AtemTarget) + Send + Sync>;
 
 /// 클라이언트 태스크가 쓰는 것들.
 #[derive(Clone)]
@@ -101,6 +103,8 @@ pub(crate) struct ClientCtx {
     pub timings: Timings,
     /// 제품명을 알았을 때 부른다. 여기서 프로필 매핑을 적용한다.
     pub on_identified: IdentifiedFn,
+    /// 초기 동기화를 마쳐 연결됨이 됐을 때 부른다('이전 출처로 다시 연결'에 쓸 출처는 이때만 갱신한다).
+    pub on_connected: ConnectedFn,
 }
 
 impl ClientCtx {
@@ -427,6 +431,7 @@ fn mark_ready(ctx: &ClientCtx, target: AtemTarget, state: &mut SessionState) {
     }
     lock(&ctx.shared.inner).connected_since = Some(Instant::now());
     ctx.set_state(AtemState::Connected);
+    (ctx.on_connected)(target);
 }
 
 /// 패킷 하나의 명령들을 반영한다.

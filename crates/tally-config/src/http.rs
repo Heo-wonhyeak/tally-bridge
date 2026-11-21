@@ -194,10 +194,11 @@ impl TallyHttp {
         let attempts = options.attempts.max(1);
         let mut attempt = 1;
         loop {
-            let (result, retryable) = match raw_exchange(addr, request.as_bytes(), &options).await {
-                Err(failure) => (Err(failure.into_reason()), true),
-                Ok(exchange) => classify_page(&exchange),
-            };
+            let (result, retryable) =
+                match raw_exchange(addr, request.as_bytes(), &options, &no_check).await {
+                    Err(failure) => (Err(failure.into_reason()), true),
+                    Ok(exchange) => classify_page(&exchange),
+                };
             match result {
                 Ok(html) => return Ok(html),
                 Err(reason) if retryable && attempt < attempts => {
@@ -211,7 +212,17 @@ impl TallyHttp {
     }
 
     /// `POST /save`로 설정을 보낸다. 본문은 검증을 통과한 계획에서만 만들어진다.
-    pub(crate) async fn post_save(&self, ip: Ipv4Addr, body: &FormBody) -> PostOutcome {
+    ///
+    /// `before_send`는 시도마다 두 번 부른다: 그 탈리의 잠금을 얻은 뒤 연결하기 전(빠른 거부)과, **TCP 연결이
+    /// 성공한 뒤 첫 바이트를 쓰기 직전**(최종 확인, 연결을 맺는 사이 바뀐 것도 막는다). `Err`면 보내지 않고
+    /// [`FailureReason::DestinationRejected`]로 끝낸다(이번 시도는 아무것도 쓰지 않았고 앞선 시도는 연결조차 못
+    /// 한 경우뿐이라 `request_sent: false`. 이전 단계에서 나간 적이 있으면 호출자가 그 이력을 지킨다).
+    pub(crate) async fn post_save(
+        &self,
+        ip: Ipv4Addr,
+        body: &FormBody,
+        before_send: &(dyn Fn() -> Result<(), String> + Send + Sync),
+    ) -> PostOutcome {
         let addr = match self.resolve(ip) {
             Ok(addr) => addr,
             Err(reason) => {
@@ -234,7 +245,22 @@ impl TallyHttp {
         let attempts = options.attempts.max(1);
         let mut attempt = 1;
         loop {
-            match raw_exchange(addr, &request, &options).await {
+            if let Err(detail) = before_send() {
+                tracing::warn!(%ip, attempt, %detail, "보내기 직전 목적지 확인에서 거부돼 보내지 않습니다");
+                return PostOutcome::Failed {
+                    reason: FailureReason::DestinationRejected { detail },
+                    request_sent: false,
+                };
+            }
+            match raw_exchange(addr, &request, &options, before_send).await {
+                // 쓰기 직전 목적지 확인이 거부했다. 다시 시도하지 않는다.
+                Err(ConnectFailure::Rejected(detail)) => {
+                    tracing::warn!(%ip, attempt, %detail, "연결 뒤 쓰기 직전 목적지 확인에서 거부돼 보내지 않습니다");
+                    return PostOutcome::Failed {
+                        reason: FailureReason::DestinationRejected { detail },
+                        request_sent: false,
+                    };
+                }
                 // 연결조차 못 했으면 아무것도 나가지 않았으므로 다시 시도해도 안전하다.
                 Err(failure) if attempt < attempts => {
                     tracing::debug!(%ip, attempt, reason = %failure.clone().into_reason(), "저장 요청 연결 재시도");
@@ -260,6 +286,8 @@ impl TallyHttp {
 enum ConnectFailure {
     Timeout,
     Io(String),
+    /// 연결은 됐지만 첫 쓰기 직전 목적지 확인이 거부했다(아무것도 쓰지 않았다).
+    Rejected(String),
 }
 
 impl ConnectFailure {
@@ -267,8 +295,14 @@ impl ConnectFailure {
         match self {
             ConnectFailure::Timeout => FailureReason::ConnectTimeout,
             ConnectFailure::Io(detail) => FailureReason::ConnectFailed { detail },
+            ConnectFailure::Rejected(detail) => FailureReason::DestinationRejected { detail },
         }
     }
+}
+
+/// 첫 쓰기 직전 확인이 없는 요청(설정 읽기).
+fn no_check() -> Result<(), String> {
+    Ok(())
 }
 
 /// 요청이 어디까지 나갔는지.
@@ -306,6 +340,7 @@ async fn raw_exchange(
     addr: SocketAddr,
     request: &[u8],
     options: &HttpOptions,
+    before_write: &(dyn Fn() -> Result<(), String> + Send + Sync),
 ) -> Result<RawExchange, ConnectFailure> {
     let started = Instant::now();
     let deadline = started + options.total_timeout;
@@ -317,6 +352,10 @@ async fn raw_exchange(
     };
     // 작은 요청이 지연 없이 한 번에 나가게 한다. 실패해도 동작에는 지장이 없다.
     let _ = stream.set_nodelay(true);
+    // 연결은 됐지만 아직 아무것도 쓰지 않았다. 여기서 마지막으로 확인한다(연결을 맺는 사이 바뀐 것도 막는다).
+    if let Err(detail) = before_write() {
+        return Err(ConnectFailure::Rejected(detail));
+    }
 
     match timeout_at(deadline, stream.write_all(request)).await {
         Err(_) => {

@@ -4,10 +4,13 @@
 // 전제(tallysim): fake-atem 127.0.0.1:19910, fake-site --numbers 3,4 --waiting 3,4 (예전 중계기 주소를 보는 탈리 2대),
 // --decoys <앞자리>.1 (탈리가 아닌 웹 기기), --silent <앞자리>.9 (응답 없음). 실제 네트워크로는 아무것도 보내지 않는다.
 import { api } from "./lib/api";
+import { currentSource } from "./lib/domain";
+import { tallyReceivableAddrs } from "./lib/domain";
 import { HELP_TOPICS } from "./lib/help";
 import { app } from "./lib/state.svelte";
 import {
   addFailure,
+  button,
   check,
   click,
   confirmDialog,
@@ -46,7 +49,7 @@ async function flow() {
   // ── 첫 실행 안내 ──
   await go("main");
   await check("첫 실행 안내 보임", !!el("[data-onboarding]") && text().includes("처음 시작하기"));
-  await api.connect(ATEM);
+  await api.connect(ATEM, currentSource(await api.snapshot()));
   await waitFor("ATEM 연결", () => snap().atem.state === "connected", 20000);
   await shot("01-main-onboarding", "첫 실행: '처음 시작하기' 도움말을 권하는 안내(처음 시작하기 / 다시 보지 않기), 사이드바 아래 '도움말' 버튼");
 
@@ -101,7 +104,8 @@ async function flow() {
   await check("주소 직접 확인: 탈리가 아닌 기기", (app.toast ?? "").includes("탈리가 아닌 기기"), app.toast ?? "");
 
   // ── 서브넷이 다른 이 PC 주소로는 막힌다 ──
-  const other = snap().network.addrs.find((a) => a.ip !== iface.ip && !a.link_local);
+  // '이 PC로 연결' 후보는 탈리 접속을 받는 랜 주소만이다(Tailscale 100.x 등은 후보가 아니다). 같은 판정으로 고른다.
+  const other = tallyReceivableAddrs(snap()).find((a) => a.ip !== iface.ip);
   if (other) {
     setInput(el<HTMLSelectElement>("#relink-ip"), other.ip);
     await sleep(200);
@@ -162,6 +166,19 @@ async function flow() {
     ![...document.querySelectorAll<HTMLButtonElement>("button")].some((b) => b.innerText.trim() === "확인했습니다"),
   );
   await shot("09-relink-rest", "자동 확인 뒤 5단계: '이 PC 접속을 확인했습니다' + '나머지 1대 연결'");
+  // ── R12-01: 확인창 → 진행 화면 → 멈추기를 실제로 누른다(시뮬레이터 일괄 지연 TALLYBRIDGE_SIM_REST_DELAY_MS 동안) ──
+  await click("나머지 ");
+  await confirmDialog("나머지 ");
+  await check("일괄 전송을 승인하면 확인창이 바로 닫힘", !el(".dialog"));
+  const stopVisible = await waitFor("진행 화면의 멈추기", () => !!button("멈추기") && !!app.job?.busy, 3000);
+  await check("진행 중 '멈추기'를 누를 수 있음(화면을 덮는 확인창 없음)", stopVisible && !el(".overlay"));
+  await shot("09b-relink-rest-stop-button", "R12-01: '나머지 1대 연결' 승인 직후 확인창이 닫히고 진행 화면의 '멈추기'를 누를 수 있음");
+  await click("멈추기");
+  await waitFor("일괄 전송 멈춤", () => !!app.job && !app.job.busy, 30000);
+  const pendingAfterStop = app.job?.states.filter((s) => s.state === "pending").length ?? -1;
+  await check("멈추기를 누르면 남은 탈리는 보내지 않고 대기", pendingAfterStop === 1, `대기 ${pendingAfterStop}대`);
+  await shot("09c-relink-rest-stopped", "R12-01: 멈추기 → 남은 1대는 보내지 않고 대기, '나머지 1대 연결'로 다시 시작 가능");
+  // 멈춘 뒤 다시 보내기: 끝난 실행의 멈춤이 새 실행을 멈추지 않는다(R11-02·R12-02).
   await click("나머지 ");
   await confirmDialog("나머지 ");
   await waitFor("결과", () => text().includes("수락 2대"), 40000);

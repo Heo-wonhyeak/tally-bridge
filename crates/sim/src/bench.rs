@@ -3,12 +3,19 @@
 //! 가짜 ATEM이 Program/Preview를 바꾸는 패킷을 보내기 직전 시각부터, 각 가짜 탈리가 그 상태를
 //! 담은 `TlIn`을 받은 시각까지를 잰다. 모두 같은 프로세스·루프백이라 네트워크 지연은 빠져 있고,
 //! 엔진이 더하는 지연(수신 → 합성 → 송신)과 유실 시 재전송 대기가 드러난다.
+//!
+//! `via_link`를 켜면 두 대 연동 경로(가짜 ATEM → 보내는 엔진 → 중계기 → 받는 엔진 → 탈리)를 잰다.
+//! 유실 확률은 ATEM 쪽, 링크(중계기), 탈리 쪽 세 구간 모두에 같이 건다.
 
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tallybridge_engine::Mode;
+use tokio::sync::mpsc;
 
+use crate::fake_atem::FakeAtem;
+use crate::fake_tally::Observation;
+use crate::link_rig::{LinkRig, LinkRigConfig};
 use crate::rig::{Rig, RigConfig};
 
 /// 벤치 설정.
@@ -30,6 +37,8 @@ pub struct BenchConfig {
     pub hello_resend: Option<Duration>,
     /// 송출 기준 모드. `None`이면 엔진 기본값(tlin).
     pub mode: Option<Mode>,
+    /// 두 대 연동 경로로 잰다.
+    pub via_link: bool,
 }
 
 /// 벤치 결과(ms).
@@ -45,6 +54,8 @@ pub struct BenchReport {
     pub seed: u64,
     /// 송출 기준 모드.
     pub mode: Mode,
+    /// 경로: `single`(엔진 하나) 또는 `link`(두 대 연동).
+    pub path: &'static str,
     /// 측정된 표본 수(변경 × 탈리 중 제한 시간 안에 도착한 것).
     pub samples: usize,
     /// 제한 시간 안에 도착하지 않은 표본 수.
@@ -76,6 +87,9 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 /// 벤치를 돌린다.
 pub async fn run(cfg: BenchConfig) -> Result<BenchReport, String> {
+    if cfg.via_link {
+        return run_link(cfg).await;
+    }
     let mut rig_cfg = RigConfig::new(cfg.tallies, cfg.inputs).with_loss(cfg.loss);
     rig_cfg.atem.seed = cfg.seed;
     if let Some(hello_resend) = cfg.hello_resend {
@@ -88,7 +102,42 @@ pub async fn run(cfg: BenchConfig) -> Result<BenchReport, String> {
     let mode = rig.engine.snapshot().mode;
     let ready = rig.wait_ready(Duration::from_secs(120)).await?;
     while rig.observations.try_recv().is_ok() {}
+    measure(
+        &cfg,
+        &rig.atem,
+        &mut rig.observations,
+        mode,
+        "single",
+        ready,
+    )
+    .await
+}
 
+/// 두 대 연동 경로로 잰다.
+async fn run_link(cfg: BenchConfig) -> Result<BenchReport, String> {
+    let mut rig_cfg = LinkRigConfig::new(cfg.tallies, cfg.inputs).with_loss(cfg.loss);
+    rig_cfg.atem.seed = cfg.seed;
+    if let Some(hello_resend) = cfg.hello_resend {
+        rig_cfg.receiver.timings.tally_hello_resend = hello_resend;
+    }
+    let mut rig = LinkRig::start(rig_cfg).await?;
+    if let Some(mode) = cfg.mode {
+        rig.sender.set_mode(mode);
+    }
+    let mode = rig.sender.snapshot().mode;
+    let ready = rig.wait_ready(Duration::from_secs(120)).await?;
+    while rig.observations.try_recv().is_ok() {}
+    measure(&cfg, &rig.atem, &mut rig.observations, mode, "link", ready).await
+}
+
+async fn measure(
+    cfg: &BenchConfig,
+    atem: &FakeAtem,
+    observations: &mut mpsc::UnboundedReceiver<Observation>,
+    mode: Mode,
+    path: &'static str,
+    ready: Duration,
+) -> Result<BenchReport, String> {
     let inputs = cfg.inputs.max(2) as u16;
     let mut latencies: Vec<f64> = Vec::with_capacity(cfg.changes * cfg.tallies);
     let mut missing = 0usize;
@@ -100,7 +149,7 @@ pub async fn run(cfg: BenchConfig) -> Result<BenchReport, String> {
         expected[usize::from(program) - 1] |= 1;
         expected[usize::from(preview) - 1] |= 2;
 
-        let sent_at = rig.atem.cut(program, preview).await;
+        let sent_at = atem.cut(program, preview).await;
         let deadline = Instant::now() + PER_CHANGE_TIMEOUT;
         let mut arrived = vec![false; cfg.tallies];
         let mut count = 0usize;
@@ -109,7 +158,7 @@ pub async fn run(cfg: BenchConfig) -> Result<BenchReport, String> {
             if left.is_zero() {
                 break;
             }
-            let Ok(Some(observation)) = tokio::time::timeout(left, rig.observations.recv()).await
+            let Ok(Some(observation)) = tokio::time::timeout(left, observations.recv()).await
             else {
                 break;
             };
@@ -137,6 +186,7 @@ pub async fn run(cfg: BenchConfig) -> Result<BenchReport, String> {
         loss: cfg.loss,
         seed: cfg.seed,
         mode,
+        path,
         samples: latencies.len(),
         missing,
         ready_ms: ready.as_secs_f64() * 1000.0,

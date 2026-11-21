@@ -1,9 +1,11 @@
 // 화면 전체가 함께 보는 상태. 엔진 스냅샷은 러스트 펌프가 초당 최대 4번 보내 준다.
 import { listen } from "@tauri-apps/api/event";
-import { api, errorText } from "./api";
+import { api, errorText, isStale } from "./api";
+import { deviceKeyOf } from "./domain";
+import type { LinkSide } from "./link";
 import type { AppInfo, JobView, SiteView, Snapshot, UiView } from "./types";
 
-export type Screen = "main" | "tallies" | "mapping" | "network" | "move" | "settings" | "help";
+export type Screen = "main" | "tallies" | "mapping" | "network" | "link" | "move" | "settings" | "help";
 export type MoveView = "home" | "wizard" | "revert" | "recovery" | "check" | "finder";
 
 /** 도움말 따라하기: 실제 화면 위에 단계 카드와 강조 표시를 띄운다. */
@@ -18,6 +20,8 @@ export interface ConfirmRequest {
   confirm: string;
   danger?: boolean;
   run: () => Promise<void> | void;
+  /** 취소했을 때 할 일(확인창을 연 선택 표시를 실제 값으로 되돌리기 등). */
+  cancel?: () => void;
 }
 
 class AppState {
@@ -25,7 +29,46 @@ class AppState {
   loadError = $state<string | null>(null);
   info = $state<AppInfo | null>(null);
   snapshot = $state<Snapshot | null>(null);
-  ui = $state<UiView | null>(null);
+  /** 러스트가 준 화면 설정 그대로. 화면은 `ui`(받는 중이면 보내는 PC의 카메라 이름을 덮어쓴 것)를 쓴다. */
+  rawUi = $state<UiView | null>(null);
+  /** 연결 도우미에서 고른 쪽(고르기 전에는 지금 역할을 따른다). */
+  linkSide = $state<LinkSide | null>(null);
+
+  /** 화면 설정. 다른 TallyBridge에서 받는 중이면 카메라 이름은 보내는 PC의 값이다. */
+  get ui(): UiView | null {
+    const raw = this.rawUi;
+    const source = this.snapshot?.link.source;
+    if (!raw || !source) return raw;
+    return { ...raw, device: { ...raw.device, ui: { ...raw.device.ui, aliases: source.aliases } } };
+  }
+
+  /** 장비별 화면 설정을 받는 유일한 길(get_ui·각 설정 명령의 응답·처음 불러오기 모두). 응답의 장비 키가 지금
+   * 스냅샷의 장비와 같을 때만 반영한다. 다르면(늦게 온 다른 장비의 응답) 버리고 지금 장비의 설정을 다시 받는다. */
+  acceptUi(ui: UiView | null | undefined): boolean {
+    if (!ui) return false;
+    if (this.snapshot && ui.device_key !== deviceKeyOf(this.snapshot)) {
+      this.refreshUi();
+      return false;
+    }
+    this.rawUi = ui;
+    return true;
+  }
+
+  /** 마지막으로 화면 설정을 다시 요청한 화면 스냅샷. 같은 스냅샷에서는 한 번만 요청한다(엔진이 화면보다 앞서
+   * 장비가 바뀐 경우 응답마다 다시 요청하지 않게). 다음 스냅샷이 오면 장비 키를 다시 대조한다. */
+  private uiRequestedFor = -1;
+  /** 받은 화면 스냅샷의 차례 번호(setSnapshot마다 1씩). */
+  private snapshotSeq = 0;
+
+  /** 지금 장비의 화면 설정을 다시 받는다(화면 스냅샷 하나당 한 번). 응답도 acceptUi를 거친다. */
+  refreshUi() {
+    if (this.uiRequestedFor === this.snapshotSeq) return;
+    this.uiRequestedFor = this.snapshotSeq;
+    api
+      .ui()
+      .then((ui) => this.acceptUi(ui))
+      .catch(() => undefined);
+  }
   autostart = $state<boolean | null>(null);
   job = $state<JobView | null>(null);
   sites = $state<SiteView[]>([]);
@@ -54,7 +97,7 @@ class AppState {
       const initial = await api.initial();
       this.info = initial.info;
       this.setSnapshot(initial.snapshot);
-      this.ui = initial.ui;
+      this.acceptUi(initial.ui);
       this.autostart = initial.autostart;
       this.job = initial.job;
       this.sites = await api.listSites();
@@ -66,13 +109,59 @@ class AppState {
   }
 
   setSnapshot(snapshot: Snapshot) {
-    const previousKey = this.snapshot?.mapping.profile_key ?? null;
     this.snapshot = snapshot;
+    this.snapshotSeq += 1;
     this.recordHistory(snapshot);
-    // 연결된 장비가 바뀌면 그 장비의 화면 설정(별칭·있어야 하는 탈리)을 다시 받는다.
-    if (snapshot.mapping.profile_key !== previousKey) {
-      api.ui().then((ui) => (this.ui = ui)).catch(() => {});
+    // 화면 설정이 지금 장비의 것이 아니면(장비가 바뀜) 그 장비의 화면 설정을 다시 받는다. 장비가 바뀐 순간만이
+    // 아니라 매 스냅샷마다 보므로, 늦게 온 응답으로 어긋나도 다음 스냅샷에 바로잡는다.
+    if (this.rawUi && this.rawUi.device_key !== deviceKeyOf(snapshot)) this.refreshUi();
+    this.settleKicks(snapshot);
+  }
+
+  /** 끊기를 맡긴 받는 PC(엔진이 돌려준 요청 번호 → 설치 번호). 같은 요청 번호의 서버 결과가 오면 실제 결과로
+   * 알리고 지운다(시각으로 짝짓지 않는다). 결과를 놓치면(KICK_WAIT_MS 안에 오지 않음) '끊는 중'을 끝내고 최신
+   * 목록으로 다시 조작할 수 있게 한다. */
+  kicking = $state<Record<number, string>>({});
+
+  /** 끊기를 맡겼다. 결과가 오지 않으면 일정 시간 뒤 대기를 끝낸다. */
+  startKick(request: number, install: string) {
+    this.kicking = { ...this.kicking, [request]: install };
+    if (this.snapshot) this.settleKicks(this.snapshot);
+    setTimeout(() => {
+      if (!(request in this.kicking)) return;
+      const { [request]: _, ...rest } = this.kicking;
+      this.kicking = rest;
+      this.showToast("끊기 결과를 확인하지 못했습니다. 받는 PC 목록에서 지금 상태를 보고 필요하면 다시 끊으세요.");
+    }, KICK_WAIT_MS);
+  }
+
+  /** 그 설치 번호의 받는 PC를 끊는 중인지. */
+  isKicking(install: string): boolean {
+    return Object.values(this.kicking).includes(install);
+  }
+
+  settleKicks(snapshot: Snapshot) {
+    for (const key of Object.keys(this.kicking)) {
+      const request = Number(key);
+      const done = snapshot.link.kicks.find((kick) => kick.request === request);
+      if (!done) continue;
+      const { [request]: _, ...rest } = this.kicking;
+      this.kicking = rest;
+      this.showToast(
+        done.result === "kicked"
+          ? "받는 PC를 끊었습니다"
+          : done.result === "gone"
+            ? "그 받는 PC는 이미 떠나 있어 끊을 것이 없었습니다"
+            : "그 주소에 다른 PC가 붙어 있어 끊지 않았습니다(목록을 다시 확인하세요)",
+      );
     }
+  }
+
+  /** 화면 설정이 지금 장비의 것인지(아니면 편집하지 않는다: 다른 장비의 값으로 덮어쓰지 않게). */
+  get uiForCurrentDevice(): UiView | null {
+    const ui = this.ui;
+    if (!ui || !this.snapshot) return null;
+    return ui.device_key === deviceKeyOf(this.snapshot) ? ui : null;
   }
 
   private recordHistory(snapshot: Snapshot) {
@@ -100,6 +189,8 @@ class AppState {
       return await work();
     } catch (error) {
       this.showToast(errorText(error));
+      // 화면을 그린 뒤 상태가 바뀌어 엔진이 거절했다: 최신 상태를 바로 받아 다시 보이게 한다(사용자가 바뀐 상태로 다시 확인).
+      if (isStale(error)) void api.snapshot().then((snapshot) => this.setSnapshot(snapshot)).catch(() => undefined);
       return undefined;
     }
   }
@@ -129,6 +220,9 @@ class AppState {
     this.modal = null;
   }
 }
+
+/** 끊기 결과를 기다리는 최대 시간. 서버는 결과를 1분 동안 싣고 보통 1초 안에 처리한다. */
+const KICK_WAIT_MS = 15_000;
 
 /** 불안정 판정에 쓰는 기록 길이. */
 const HISTORY_MS = 5 * 60 * 1000;

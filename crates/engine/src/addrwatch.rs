@@ -67,8 +67,13 @@ pub(crate) struct WatchShared {
     pub inner: Mutex<WatchInner>,
 }
 
+/// 감시에서 건너뛸 주소(두 대 연동 상대 PC)를 돌려주는 함수.
+pub(crate) type SkipFn = Arc<dyn Fn() -> Vec<Ipv4Addr> + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct WatchCtx {
+    /// 두 대 연동 상대 PC 주소. 탈리가 아니므로 핑·탈리 페이지 확인을 하지 않는다.
+    pub skip: SkipFn,
     pub shared: Arc<WatchShared>,
     pub server: Arc<ServerShared>,
     pub net: Arc<NetShared>,
@@ -98,7 +103,8 @@ async fn round(ctx: &WatchCtx, addresses: &[Ipv4Addr]) -> Option<RoundResult> {
             .iter()
             .any(|device| device.ip == ip && device.active_sessions > 0);
         let is_local = lock(&ctx.net.inner).addrs.iter().any(|addr| addr.ip == ip);
-        if is_tally || is_local {
+        // 연동 상대는 한 바퀴 도는 사이에도 붙을 수 있으니 주소마다 지금 목록을 본다.
+        if is_tally || is_local || (ctx.skip)().contains(&ip) {
             continue;
         }
         let presence = (ctx.checker)(ip).await;
@@ -114,13 +120,29 @@ async fn round(ctx: &WatchCtx, addresses: &[Ipv4Addr]) -> Option<RoundResult> {
         if !presence.replied() {
             continue;
         }
+        if (ctx.skip)().contains(&ip) {
+            // 핑을 기다리는 사이에 연동 상대로 붙었다. 탈리 페이지를 읽으러 가지 않는다.
+            continue;
+        }
         if let Some(port) = ctx.probe_port {
             // 탈리 페이지가 나오면 아직 접속하지 않은 탈리다. 충돌로 보지 않는다.
-            match probe::probe_tally(&ctx.locks, ip, port, Duration::from_secs(2)).await {
-                Some(page) if page.tally_no.is_some() => continue,
-                Some(_) => {}
+            // 잠금을 기다리는 동안(최대 25초) 연동 상대로 붙을 수 있으니, 잠금을 얻은 뒤 요청 직전에 다시 본다.
+            let skip = ctx.skip.clone();
+            let still_wanted = move || !skip().contains(&ip);
+            match probe::probe_tally_guarded(
+                &ctx.locks,
+                ip,
+                port,
+                Duration::from_secs(2),
+                still_wanted,
+            )
+            .await
+            {
+                probe::GuardedProbe::Done(page) if page.tally_no.is_some() => continue,
+                probe::GuardedProbe::Done(_) => {}
+                probe::GuardedProbe::Skipped => continue,
                 // 다른 요청(장소 이동)이 그 주소를 쓰는 중이다. 이번 바퀴에서는 판단하지 않는다.
-                None => {
+                probe::GuardedProbe::Busy => {
                     result.unchecked.push(ip);
                     result.unchecked_reason.get_or_insert_with(|| {
                         "다른 작업이 그 탈리를 쓰고 있어 확인하지 못했습니다".to_string()
@@ -129,12 +151,12 @@ async fn round(ctx: &WatchCtx, addresses: &[Ipv4Addr]) -> Option<RoundResult> {
                 }
             }
         }
-        // 확인하는 사이에 탈리로 접속했을 수 있다.
+        // 확인하는 사이에 탈리로 접속했거나 연동 상대로 붙었을 수 있다.
         let joined = lock(&ctx.server.inner)
             .devices
             .iter()
             .any(|device| device.ip == ip && device.active_sessions > 0);
-        if !joined {
+        if !joined && !(ctx.skip)().contains(&ip) {
             result
                 .conflicts
                 .push((ip, presence.mac().map(str::to_string)));
@@ -308,6 +330,7 @@ mod tests {
         let (events_tx, events) = broadcast::channel(16);
         Rig {
             ctx: WatchCtx {
+                skip: Arc::new(Vec::new),
                 shared: Arc::new(WatchShared::default()),
                 server,
                 net,
@@ -367,6 +390,93 @@ mod tests {
                 ip("192.168.10.54")
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn link_peer_addresses_are_not_checked() {
+        // 두 대 연동 상대 PC(받는 PC·보내는 PC)는 탈리가 아니다. 그 주소가 감시 목록에 있어도
+        // 핑·탈리 페이지 확인을 하지 않고 충돌로도 보지 않는다.
+        let answers = HashMap::from([
+            (ip("100.64.0.9"), replied("aa:aa:aa:aa:aa:09")),
+            (ip("192.168.10.53"), replied("a4:83:e7:2c:10:9f")),
+        ]);
+        let addresses = vec![ip("100.64.0.9"), ip("192.168.10.53")];
+        let mut r = rig(answers, addresses.clone());
+        r.ctx.skip = Arc::new(|| vec![ip("100.64.0.9")]);
+        let found = round(&r.ctx, &addresses).await.unwrap().conflicts;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, ip("192.168.10.53"));
+        assert_eq!(*r.asked.lock().unwrap(), vec![ip("192.168.10.53")]);
+    }
+
+    #[tokio::test]
+    async fn peer_that_links_during_a_round_is_not_checked() {
+        // 앞 주소를 확인하는 사이에 뒤 주소의 PC가 연동 상대로 붙었다. 그 PC에는 핑도 보내지 않는다.
+        let answers = HashMap::from([
+            (ip("192.168.10.53"), replied("a4:83:e7:2c:10:9f")),
+            (ip("100.64.0.9"), replied("aa:aa:aa:aa:aa:09")),
+        ]);
+        let addresses = vec![ip("192.168.10.53"), ip("100.64.0.9")];
+        let mut r = rig(answers, addresses.clone());
+        let asked = r.asked.clone();
+        r.ctx.skip = Arc::new(move || {
+            if asked.lock().unwrap().contains(&ip("192.168.10.53")) {
+                vec![ip("100.64.0.9")]
+            } else {
+                Vec::new()
+            }
+        });
+        let found = round(&r.ctx, &addresses).await.unwrap().conflicts;
+        assert_eq!(found.len(), 1);
+        assert_eq!(*r.asked.lock().unwrap(), vec![ip("192.168.10.53")]);
+    }
+
+    #[tokio::test]
+    async fn peer_that_links_while_waiting_for_the_tally_lock_gets_no_page_request() {
+        // 장소 이동이 그 주소의 잠금을 쥔 동안 기다리다가, 그 사이 연동 상대로 붙은 PC에는 탈리 페이지
+        // 요청을 보내지 않는다(잠금을 얻은 뒤 요청 직전에 다시 확인).
+        let page = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = page.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let hits = hits.clone();
+            tokio::spawn(async move {
+                while let Ok((_stream, _)) = page.accept().await {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+        let peer = Ipv4Addr::LOCALHOST;
+        let answers = HashMap::from([(peer, replied("aa:aa:aa:aa:aa:09"))]);
+        let mut r = rig(answers, vec![peer]);
+        r.ctx.probe_port = Some(port);
+        let linked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let linked = linked.clone();
+            r.ctx.skip = Arc::new(move || {
+                if linked.load(std::sync::atomic::Ordering::SeqCst) {
+                    vec![peer]
+                } else {
+                    Vec::new()
+                }
+            });
+        }
+        let held = r.ctx.locks.lock(peer).await;
+        let ctx = r.ctx.clone();
+        let round_task = tokio::spawn(async move { round(&ctx, &[peer]).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // 잠금을 기다리는 사이에 연동 상대로 붙었다.
+        linked.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
+        let result = round_task.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "페이지 요청 없음"
+        );
+        assert!(result.conflicts.is_empty());
+        assert!(result.unchecked.is_empty());
     }
 
     #[tokio::test]

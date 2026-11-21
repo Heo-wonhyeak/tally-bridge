@@ -2,7 +2,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { api } from "../../lib/api";
-  import { camFull, dateText, WEAK_SIGNAL_DBM } from "../../lib/domain";
+  import { camFull, dateText, relinkSuggestion, tallyLanAddress, tallyReceivableAddrs, WEAK_SIGNAL_DBM } from "../../lib/domain";
   import { app } from "../../lib/state.svelte";
   import type { LocalAddr, ScanReport, ScanRow } from "../../lib/types";
   import Banner from "../../components/Banner.svelte";
@@ -63,9 +63,13 @@
   }
 
   /** 찾은 탈리와 같은 네트워크인 이 PC 주소(찾은 연결)를 먼저 고른다. */
+  // '이 PC로 연결' 후보는 탈리 접속을 실제로 받는 랜 주소만(PC 두 대 연결·네트워크 화면과 같은 판정).
+  const receivable = $derived(tallyReceivableAddrs(snap));
+  const lan = $derived(tallyLanAddress(snap));
+
   function suggestRelay(next: ScanReport): string {
-    if (addrs.some((a) => a.ip === next.interface_ip)) return next.interface_ip;
-    return addrs[0]?.ip ?? "";
+    // 찾은 인터페이스가 받을 수 있는 주소면 그것, 아니면 공통 판정. 없으면 기본값을 주지 않는다.
+    return relinkSuggestion(snap, next.interface_ip);
   }
 
   /**
@@ -226,7 +230,7 @@
               <td>{row.tally_name}</td>
               <td>
                 {row.relay_ip}
-                {#if row.points_here}<span class="tag ok" style="margin-left:6px">이 PC</span>{:else}<span class="tag warn" style="margin-left:6px">다른 주소</span>{/if}
+                {#if row.points_here}<span class="tag ok" style="margin-left:6px">이 PC</span>{:else if row.points_other_local}<span class="tag warn" style="margin-left:6px" title="이 PC의 주소이지만 탈리 접속을 받지 않는 주소(Tailscale 등)입니다. '이 PC로 연결'로 랜 주소로 고칠 수 있습니다">이 PC의 받지 않는 주소</span>{:else}<span class="tag warn" style="margin-left:6px">다른 주소</span>{/if}
                 {#if row.atem_status}<div class="sub small">탈리가 본 상태: {row.atem_status}</div>{/if}
               </td>
               <td>{#if row.connected_here}<span class="state ok">접속함</span>{:else}<span class="state idle">접속 안 함</span>{/if}</td>
@@ -263,14 +267,18 @@
     <div class="row" style="gap:16px;align-items:flex-end;flex-wrap:wrap">
       <div class="field" style="margin:0">
         <label for="relink-ip">이 PC 주소(탈리에 넣을 값)</label>
-        <select id="relink-ip" bind:value={relay} style="width:300px" disabled={!!job}>
-          {#each addrs as a (a.name + a.ip)}<option value={a.ip}>{a.ip} ({a.name})</option>{/each}
+        <select id="relink-ip" bind:value={relay} style="width:300px" disabled={!!job || receivable.length === 0}>
+          {#each receivable as a (a.name + a.ip)}<option value={a.ip}>{a.ip} ({a.name})</option>{/each}
         </select>
       </div>
       <button class="btn primary big" onclick={read} disabled={reading || picked.length === 0 || !relay || !!job}>
         {reading ? "읽는 중…" : `고른 ${picked.length}대 현재 설정 읽기`}
       </button>
     </div>
+    {#if receivable.length === 0}
+      <p style="margin:10px 0 0" data-relink-blocked><span class="state bad">이 PC로 연결할 수 없음</span> {lan.problem ?? "탈리 접속을 받을 수 있는 랜 주소가 없습니다."}
+        <button class="link" onclick={() => app.go("network")}>네트워크 화면 열기</button></p>
+    {/if}
     <p class="sub small" style="margin:10px 0 0">
       읽기만 합니다. 아직 아무것도 바뀌지 않습니다. 탈리와 같은 네트워크의 이 PC 주소만 쓸 수 있습니다(다르면 미리보기에서 막습니다). 이미 이 PC를 보고 있는 탈리는 고를 수 없습니다.
     </p>

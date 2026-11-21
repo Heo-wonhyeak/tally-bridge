@@ -140,6 +140,16 @@ impl Core {
             address_watch_page_check: !simulated,
             discovery: !simulated,
             tally_locks: tally_locks.clone(),
+            link_port: Some(env.sim_link_port.unwrap_or(tallybridge_engine::LINK_PORT)),
+            link_name: Some(env.pc_name.clone().unwrap_or_else(pc_name)),
+            // 시뮬레이터 모드에서는 다른 TallyBridge에서 받기도 이 PC 주소로만 한다(저장된 바깥 출처를
+            // 되살릴 때도 같다).
+            link_target_allowed: simulated.then(local_only_guard),
+            link_foreign_addrs: if simulated {
+                env.sim_foreign_addrs.clone()
+            } else {
+                Vec::new()
+            },
             ..EngineOptions::default()
         })
         .map_err(|e| e.to_string())?;
@@ -177,7 +187,10 @@ impl Core {
             },
             ..MoverOptions::default()
         };
-        let mover = Mover::new(http, backups, options).with_address_prober(probes.tally_prober());
+        // 보내기 직전(탈리 잠금을 얻은 뒤 POST 시도마다) 지금의 OS 주소·탈리 서버 바인딩으로 목적지를 다시 확인한다.
+        let mover = Mover::new(http, backups, options)
+            .with_address_prober(probes.tally_prober())
+            .with_destination_guard(crate::finder::live_destination_guard(handle.clone()));
 
         Ok(Core {
             env,
@@ -238,10 +251,12 @@ impl Core {
     }
 
     /// 지금 장비에 맞춘 화면 설정.
+    ///
+    /// 다른 TallyBridge에서 받는 중이면 보내는 PC가 알려 준 장비 키(제품명@IP)로 고른다(있어야 하는
+    /// 탈리·카드 표시는 이 PC 것이고, 카메라 이름은 화면이 보내는 PC의 값을 쓴다).
     pub fn ui_view(&self, snapshot: &Snapshot) -> UiView {
         let settings = self.ui.get();
-        let device_key = snapshot.mapping.profile_key.clone();
-        let product_name = snapshot.atem.product_name.clone();
+        let (device_key, product_name) = device_of(snapshot);
         let device = settings.resolve(device_key.as_deref(), product_name.as_deref());
         UiView {
             settings,
@@ -250,6 +265,45 @@ impl Core {
             device,
         }
     }
+}
+
+/// 화면 설정을 고를 장비(키, 제품명). 받는 중이면 보내는 PC의 장비.
+pub fn device_of(snapshot: &Snapshot) -> (Option<String>, Option<String>) {
+    match &snapshot.link.source {
+        Some(source) => (source.profile_key.clone(), source.product_name.clone()),
+        None => (
+            snapshot.mapping.profile_key.clone(),
+            snapshot.atem.product_name.clone(),
+        ),
+    }
+}
+
+/// 이 PC 주소(루프백 포함)만 허락하는 받기 주소 제한(시뮬레이터 모드).
+fn local_only_guard() -> tallybridge_engine::LinkTargetGuard {
+    std::sync::Arc::new(|ip: std::net::Ipv4Addr| {
+        ip.is_loopback()
+            || tallybridge_engine::list_ipv4()
+                .unwrap_or_default()
+                .iter()
+                .any(|addr| addr.ip == ip)
+    })
+}
+
+/// 두 대 연결 상대 화면에 보일 이 PC 이름. 맥은 공유 설정의 컴퓨터 이름, 그 밖에는 엔진 기본값.
+fn pc_name() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output();
+        if let Ok(output) = output {
+            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if output.status.success() && !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    tallybridge_engine::link::default_pc_name()
 }
 
 /// R4 회귀 시험: 엔진의 탈리 페이지 읽기와 장소 이동의 설정 읽기가 같은 탈리로 동시에 나가지 않는지.
@@ -305,6 +359,10 @@ mod tally_lock_tests {
             sim_probe_port: Some(port),
             sim_in_use: HashMap::new(),
             sim_tally_port: None,
+            sim_link_port: None,
+            sim_foreign_addrs: Vec::new(),
+            sim_rest_delay: None,
+            pc_name: None,
             qa_out: None,
             qa_flow: None,
             warnings: Vec::new(),

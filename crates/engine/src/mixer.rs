@@ -102,10 +102,65 @@ pub fn synthesize(mode: Mode, table: &MapTable, up: &Upstream) -> Frame {
     frame
 }
 
+/// 매핑 전 ATEM 입력별 플래그(입력 1부터 `count`개, 최대 40개). 두 대 연동에서 받는 쪽 화면의
+/// 'ATEM 입력 전체'에 쓴다. 탈리 출력에는 쓰지 않는다.
+pub fn input_flags(mode: Mode, up: &Upstream, count: usize) -> Vec<u8> {
+    let count = count.min(TALLY_SLOTS);
+    if !up.ready {
+        return Vec::new();
+    }
+    match mode {
+        Mode::Tlin => (0..count)
+            .map(|i| up.tlin.get(i).copied().unwrap_or(0) & tally::MASK)
+            .collect(),
+        Mode::Me1 => {
+            let program = up.program.first().copied().flatten();
+            let preview = up.preview.first().copied().flatten();
+            (1..=count as u16)
+                .map(|input| {
+                    let mut flags = 0;
+                    if program == Some(input) {
+                        flags |= tally::PROGRAM;
+                    }
+                    if preview == Some(input) {
+                        flags |= tally::PREVIEW;
+                    }
+                    flags
+                })
+                .collect()
+        }
+    }
+}
+
+/// [`Mixer::link_view`]의 결과(같은 순간의 값).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LinkView {
+    pub frame: Frame,
+    pub inputs: Vec<u8>,
+    pub mode: Mode,
+    pub table: MapTable,
+}
+
 struct Inner {
     mode: Mode,
     table: MapTable,
     up: Upstream,
+    /// 다른 TallyBridge에서 받는 중인지. 켜져 있으면 ATEM 상태·모드·매핑은 쓰지 않고
+    /// `link` 플래그를 그대로 내보낸다(매핑은 보내는 쪽에서 이미 적용했다).
+    from_link: bool,
+    /// 보내는 쪽에서 받은 플래그. `None`이면(아직 못 받음·끊김) 모두 끈다.
+    link: Option<Frame>,
+    /// 지금 출처의 세대. 다른 세대(예전 출처)에서 온 플래그는 버린다.
+    link_generation: u64,
+}
+
+impl Inner {
+    fn output(&self) -> Frame {
+        if self.from_link {
+            return self.link.unwrap_or([0u8; TALLY_SLOTS]);
+        }
+        synthesize(self.mode, &self.table, &self.up)
+    }
 }
 
 /// 합성 상태를 쥐고 결과를 탈리 서버로 내보낸다.
@@ -126,6 +181,9 @@ impl Mixer {
                 mode,
                 table: identity_table(),
                 up: Upstream::default(),
+                from_link: false,
+                link: None,
+                link_generation: 0,
             }),
             tx,
             events,
@@ -134,7 +192,7 @@ impl Mixer {
     }
 
     fn publish(&self, inner: &Inner) {
-        let frame = synthesize(inner.mode, &inner.table, &inner.up);
+        let frame = inner.output();
         let changed = self.tx.send_if_modified(|current| {
             if *current == frame {
                 false
@@ -177,12 +235,51 @@ impl Mixer {
         self.publish(&inner);
     }
 
+    /// 출처를 바꾼다(`true` = 다른 TallyBridge, `false` = ATEM)와 그 출처의 세대. 바꾸는 순간 받은
+    /// 플래그는 지워 예전 출처의 불이 남지 않는다.
+    pub(crate) fn set_from_link(&self, from_link: bool, generation: u64) {
+        let mut inner = lock(&self.inner);
+        inner.from_link = from_link;
+        inner.link_generation = generation;
+        inner.link = None;
+        self.publish(&inner);
+    }
+
+    /// 보내는 쪽에서 받은 플래그를 반영한다. `None`이면 모두 끈다. 받는 중이 아니거나, `generation`이
+    /// 지금 출처의 세대가 아니면(출처가 바뀐 뒤 늦게 처리된 예전 출처의 패킷) 같은 잠금 안에서 버린다.
+    pub(crate) fn set_link_frame(&self, generation: u64, frame: Option<Frame>) {
+        let mut inner = lock(&self.inner);
+        if !inner.from_link || inner.link_generation != generation {
+            return;
+        }
+        inner.link = frame.map(|mut f| {
+            for flag in f.iter_mut() {
+                *flag &= tally::MASK;
+            }
+            f
+        });
+        self.publish(&inner);
+    }
+
     pub(crate) fn mode(&self) -> Mode {
         lock(&self.inner).mode
     }
 
     pub(crate) fn table(&self) -> MapTable {
         lock(&self.inner).table
+    }
+
+    /// 두 대 연동으로 보낼 값을 **한 잠금 안에서** 함께 읽는다: 탈리 출력 플래그(매핑 뒤), 매핑 전 입력별
+    /// 플래그, 모드, 매핑 표. 출력과 입력 상태가 서로 다른 시점의 값으로 한 상태 패킷에 섞이지 않게 한다.
+    pub(crate) fn link_view(&self, input_count: Option<u8>) -> LinkView {
+        let inner = lock(&self.inner);
+        let count = input_count.map_or(inner.up.tlin.len(), usize::from);
+        LinkView {
+            frame: inner.output(),
+            inputs: input_flags(inner.mode, &inner.up, count),
+            mode: inner.mode,
+            table: inner.table,
+        }
     }
 
     pub(crate) fn upstream(&self) -> Upstream {
@@ -305,6 +402,93 @@ mod tests {
 
         mixer.reset_upstream();
         assert!(rx.borrow_and_update().iter().all(|f| *f == 0));
+    }
+
+    #[test]
+    fn link_frames_pass_through_without_mapping() {
+        let (events, _rx) = broadcast::channel(16);
+        let (mixer, rx) = Mixer::new(Mode::Tlin, events);
+        // ATEM 쪽 상태와 비항등 매핑이 남아 있어도 받는 동안에는 쓰지 않는다.
+        let mut table = identity_table();
+        table[0] = 3;
+        mixer.set_table(table);
+        mixer.update_upstream(|up| {
+            up.ready = true;
+            up.tlin = vec![0, 0, 1];
+        });
+        assert_eq!(rx.borrow()[0], 1);
+        mixer.set_from_link(true, 1);
+        assert!(rx.borrow().iter().all(|f| *f == 0), "받기 전에는 모두 꺼짐");
+        let mut frame = [0u8; TALLY_SLOTS];
+        frame[1] = 2;
+        frame[4] = 0xFD;
+        mixer.set_link_frame(1, Some(frame));
+        assert_eq!(rx.borrow()[0], 0);
+        assert_eq!(rx.borrow()[1], 2);
+        assert_eq!(rx.borrow()[4], 1, "상위 비트는 버린다");
+        mixer.set_link_frame(1, None);
+        assert!(rx.borrow().iter().all(|f| *f == 0));
+        // ATEM으로 돌아오면 받은 플래그는 남지 않는다.
+        mixer.set_link_frame(1, Some(frame));
+        mixer.set_from_link(false, 2);
+        assert_eq!(rx.borrow()[0], 1);
+        assert_eq!(rx.borrow()[1], 0);
+        mixer.set_link_frame(1, Some(frame));
+        assert_eq!(rx.borrow()[1], 0, "받는 중이 아니면 무시");
+    }
+
+    #[test]
+    fn frames_from_a_previous_source_are_dropped() {
+        // A에서 B로 바꾼 뒤, A의 수신 태스크가 늦게 처리한 패킷이 와도 B를 기다리는 동안 불이 켜지지 않는다.
+        let (events, _rx) = broadcast::channel(16);
+        let (mixer, rx) = Mixer::new(Mode::Tlin, events);
+        mixer.set_from_link(true, 1);
+        let mut lit = [0u8; TALLY_SLOTS];
+        lit[0] = 1;
+        mixer.set_link_frame(1, Some(lit));
+        assert_eq!(rx.borrow()[0], 1);
+        mixer.set_from_link(true, 2);
+        assert_eq!(rx.borrow()[0], 0, "바꾸는 순간 끔");
+        mixer.set_link_frame(1, Some(lit));
+        assert_eq!(rx.borrow()[0], 0, "예전 출처(세대 1)의 늦은 패킷은 버린다");
+        mixer.set_link_frame(2, Some(lit));
+        assert_eq!(rx.borrow()[0], 1);
+    }
+
+    #[test]
+    fn link_view_reads_output_and_inputs_from_one_state() {
+        let (events, _rx) = broadcast::channel(16);
+        let (mixer, rx) = Mixer::new(Mode::Tlin, events);
+        let mut table = identity_table();
+        table[1] = 1;
+        mixer.set_table(table);
+        mixer.update_upstream(|up| {
+            up.ready = true;
+            up.tlin = vec![2, 1, 0, 0];
+        });
+        let view = mixer.link_view(Some(4));
+        assert_eq!(
+            view.frame,
+            *rx.borrow(),
+            "보내는 출력은 탈리로 나가는 것과 같다"
+        );
+        assert_eq!(view.inputs, vec![2, 1, 0, 0]);
+        assert_eq!(view.table, table);
+        assert_eq!(&view.frame[..2], &[2, 2]);
+    }
+
+    #[test]
+    fn input_flags_are_before_mapping() {
+        // 탈리 1·2가 모두 입력 1을 보고 입력 2가 송출 중이어도, 입력별 상태에는 입력 2가 보인다.
+        let up = ready(&[2], &[1], &[2, 1, 0, 0]);
+        assert_eq!(input_flags(Mode::Tlin, &up, 4), vec![2, 1, 0, 0]);
+        assert_eq!(input_flags(Mode::Me1, &up, 3), vec![2, 1, 0]);
+        let mut table = identity_table();
+        table[1] = 1;
+        let frame = synthesize(Mode::Tlin, &table, &up);
+        assert_eq!(&frame[..2], &[2, 2], "탈리 출력은 매핑 그대로");
+        assert!(input_flags(Mode::Tlin, &Upstream::default(), 8).is_empty());
+        assert_eq!(input_flags(Mode::Tlin, &up, 60).len(), TALLY_SLOTS);
     }
 
     #[test]

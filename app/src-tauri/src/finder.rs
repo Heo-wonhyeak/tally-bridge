@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tallybridge_engine::{LocalAddr, Snapshot};
 use tallybridge_tally_config::{
-    auto_scan_range, manual_scan_range, parse_ipv4_strict, ScanOutcome, ScanResult, WifiState,
+    auto_scan_range, manual_scan_range, parse_ipv4_strict, PlanKind, ScanOutcome, ScanResult,
+    WifiState,
 };
 
 /// 도착을 기다리는 시간(탈리 재시작 + 와이파이 접속은 보통 15~25초).
@@ -51,6 +52,8 @@ pub struct ScanRow {
     pub connected_here: bool,
     /// ATEM switcher IP가 이 PC의 주소인지.
     pub points_here: bool,
+    /// 이 PC의 주소이긴 하지만 탈리 접속을 받지 않는 주소(Tailscale 등)를 보고 있다. '이 PC로 연결'로 고칠 수 있다.
+    pub points_other_local: bool,
     /// 같은 번호의 탈리가 결과에 2대 이상인지.
     pub duplicate: bool,
     /// 설명(탈리가 아니거나 읽지 못한 이유).
@@ -163,7 +166,6 @@ pub fn plan_scan(
 }
 
 fn row_of(result: &ScanResult, snapshot: &Snapshot) -> ScanRow {
-    let local: Vec<Ipv4Addr> = snapshot.network.addrs.iter().map(|addr| addr.ip).collect();
     let mut row = ScanRow {
         address: result.address,
         kind: "no_response",
@@ -177,6 +179,7 @@ fn row_of(result: &ScanResult, snapshot: &Snapshot) -> ScanRow {
         wifi_connected: None,
         connected_here: false,
         points_here: false,
+        points_other_local: false,
         duplicate: false,
         detail: None,
     };
@@ -192,7 +195,8 @@ fn row_of(result: &ScanResult, snapshot: &Snapshot) -> ScanRow {
             row.static_ip = Some(settings.static_ip);
             row.signal_dbm = page.status.signal_dbm;
             row.wifi_connected = page.status.wifi.map(|wifi| wifi == WifiState::Connected);
-            row.points_here = local.contains(&settings.relay_ip);
+            row.points_here = points_here(snapshot, settings.relay_ip);
+            row.points_other_local = points_other_local(snapshot, settings.relay_ip);
         }
         ScanOutcome::OldFirmware { family } => {
             row.kind = "old_firmware";
@@ -349,23 +353,158 @@ pub fn refresh_connected(
     snapshot: &Snapshot,
     sim_routes: &HashMap<Ipv4Addr, u16>,
 ) {
-    let local: Vec<Ipv4Addr> = snapshot.network.addrs.iter().map(|addr| addr.ip).collect();
     for row in &mut report.rows {
-        row.points_here = row.relay_ip.is_some_and(|ip| local.contains(&ip));
+        row.points_here = row.relay_ip.is_some_and(|ip| points_here(snapshot, ip));
+        row.points_other_local = row
+            .relay_ip
+            .is_some_and(|ip| points_other_local(snapshot, ip));
     }
     mark_connected(&mut report.rows, snapshot, sim_routes);
 }
 
-/// 이 PC로 연결에 쓸 주소가 이 PC의 주소인지 확인한다.
-pub fn check_relay(addrs: &[LocalAddr], relay_ip: &str) -> Result<Ipv4Addr, String> {
-    let ip = parse("이 PC 주소", relay_ip)?;
-    if addrs.iter().any(|addr| addr.ip == ip) {
-        Ok(ip)
-    } else {
-        Err(format!(
-            "{ip} 은(는) 지금 이 PC의 주소가 아닙니다. 탈리와 같은 네트워크에 연결된 이 PC 주소를 고르세요."
-        ))
+/// 이 PC 주소 `ip`가 탈리 접속을 받을 수 있는 주소인지(탈리 서버가 묶인 주소이고 Tailscale·자동 할당·루프백이
+/// 아님). 탈리 서버가 지금 열려 있는지는 따로 본다([`check_destination`]).
+fn receivable_here(snapshot: &Snapshot, ip: Ipv4Addr) -> Option<&LocalAddr> {
+    let addr = snapshot.network.addrs.iter().find(|addr| addr.ip == ip)?;
+    let bind = snapshot.server.bind_ip;
+    let usable = !tallybridge_engine::link::is_tailscale(ip)
+        && !addr.link_local
+        && !ip.is_loopback()
+        && (bind.is_unspecified() || bind == ip);
+    usable.then_some(addr)
+}
+
+/// 탈리가 이미 이 PC를 제대로 보고 있는지: 이 PC의 **탈리 접속을 받는 랜 주소**를 보고 있을 때만 참이다. 이 PC의
+/// 다른 주소(Tailscale, 받지 않게 설정한 주소 등)를 보는 탈리는 거짓이라 '이 PC로 연결'로 고칠 수 있다.
+pub fn points_here(snapshot: &Snapshot, relay_ip: Ipv4Addr) -> bool {
+    receivable_here(snapshot, relay_ip).is_some()
+}
+
+/// 탈리가 이 PC의 주소이긴 하지만 탈리 접속을 받지 않는 주소를 보고 있는지(화면에 따로 알린다).
+pub fn points_other_local(snapshot: &Snapshot, relay_ip: Ipv4Addr) -> bool {
+    snapshot
+        .network
+        .addrs
+        .iter()
+        .any(|addr| addr.ip == relay_ip)
+        && !points_here(snapshot, relay_ip)
+}
+
+/// tally-config가 그 탈리의 잠금을 얻은 뒤 저장 요청(POST) 시도마다 바로 앞에서 부르는 목적지 확인.
+/// 2초마다 갱신되는 주소 목록 사본에 기대지 않고, 그 순간의 OS 주소 목록과 탈리 서버의 현재 수신 상태·바인딩을
+/// 다시 읽어 [`check_destination_for`]로 판정한다.
+pub fn live_destination_guard(
+    handle: tallybridge_engine::EngineHandle,
+) -> tallybridge_tally_config::DestinationGuard {
+    std::sync::Arc::new(move |kind, _tally, relay_ip| {
+        let mut snapshot = handle.snapshot();
+        match tallybridge_engine::list_ipv4() {
+            Some(addrs) => snapshot.network.addrs = addrs,
+            None => {
+                return Err(
+                    "이 PC의 네트워크 주소를 지금 읽지 못해 보내지 않았습니다. 잠시 뒤 다시 시도하세요."
+                        .to_string(),
+                )
+            }
+        }
+        check_destination_for(kind, &snapshot, relay_ip)
+    })
+}
+
+/// 계획 종류에 맞는 목적지 검사(보내기 직전마다 부른다).
+///
+/// - 이 PC로 연결(`Relink`): 그 주소가 **지금도** 이 PC의 주소여야 하고 [`check_destination`]을 통과해야 한다
+///   (미리보기 뒤 DHCP 갱신 등으로 주소가 사라졌으면 보내지 않는다).
+/// - 장소 이동·되돌리기·복구: 다른 장소의 중계 PC일 수 있으므로 [`check_destination`]의 일반 규칙.
+pub fn check_destination_for(
+    kind: PlanKind,
+    snapshot: &Snapshot,
+    relay_ip: Ipv4Addr,
+) -> Result<(), String> {
+    if kind == PlanKind::Relink
+        && !snapshot
+            .network
+            .addrs
+            .iter()
+            .any(|addr| addr.ip == relay_ip)
+    {
+        return Err(format!(
+            "미리보기 때 고른 이 PC 주소({relay_ip})가 지금 이 PC에 없습니다(주소가 바뀌었을 수 있습니다). '탈리 찾기'에서 다시 시작하세요."
+        ));
     }
+    check_destination(snapshot, relay_ip)
+}
+
+/// 탈리 설정에 넣을 중계 PC 주소를 **보내기 직전마다** 확인하는 공통 검사(이 PC로 연결·장소 이동·되돌리기의
+/// 시험·일괄·개별 다시 보내기 모두). 화면의 `tallyReceivableAddrs`와 같은 조건이다.
+///
+/// - 이 PC의 주소면: 탈리 서버(UDP 9910)가 지금 열려 있고(Listening), 그 주소에 묶여 있고(모든 네트워크면
+///   전부), Tailscale·자동 할당·루프백이 아니어야 한다.
+/// - 다른 PC의 주소(다른 장소의 중계 PC)면: 이 PC에서 그 PC의 수신 상태는 알 수 없으므로 막지 않되, 탈리가
+///   닿을 수 없는 Tailscale·자동 할당·루프백 주소는 막는다.
+pub fn check_destination(snapshot: &Snapshot, relay_ip: Ipv4Addr) -> Result<(), String> {
+    let unreachable = tallybridge_engine::link::is_tailscale(relay_ip)
+        || relay_ip.is_loopback()
+        || relay_ip.octets()[..2] == [169, 254];
+    let local = snapshot
+        .network
+        .addrs
+        .iter()
+        .find(|addr| addr.ip == relay_ip);
+    if unreachable || local.is_some_and(|addr| addr.link_local) {
+        return Err(format!(
+            "{relay_ip} 은(는) 탈리가 붙는 랜 주소가 아닙니다(Tailscale·자동 할당·루프백). 탈리와 같은 공유기에 연결된 중계 PC의 랜 주소여야 합니다."
+        ));
+    }
+    if local.is_none() {
+        return Ok(());
+    }
+    // 바인딩을 바꾸는 중이면 지금 보이는 소켓 상태는 곧 버려질 옛 값이다. 전환이 끝날 때까지 보내지 않는다.
+    if snapshot.server.bind_pending {
+        let requested = snapshot.server.requested_bind_ip;
+        let target = if requested.is_unspecified() {
+            "모든 네트워크".to_string()
+        } else {
+            requested.to_string()
+        };
+        return Err(format!(
+            "탈리 접속을 받을 네트워크를 {target}(으)로 바꾸는 중입니다. 바뀐 뒤 그 주소가 맞는지 확인하고 다시 시도하세요."
+        ));
+    }
+    match &snapshot.server.socket {
+        tallybridge_engine::ServerState::Listening => {}
+        tallybridge_engine::ServerState::BindFailed { message, .. } => {
+            return Err(format!(
+                "이 PC의 탈리 접속 포트(UDP {})를 열지 못해 지금은 탈리가 이 PC에 붙을 수 없습니다({message}). '네트워크' 화면에서 먼저 해결하세요.",
+                snapshot.server.port
+            ))
+        }
+        tallybridge_engine::ServerState::Starting => {
+            return Err(format!(
+                "이 PC의 탈리 접속 포트(UDP {})를 여는 중입니다. 잠시 뒤 다시 시도하세요.",
+                snapshot.server.port
+            ))
+        }
+    }
+    let bind = snapshot.server.bind_ip;
+    if !bind.is_unspecified() && bind != relay_ip {
+        return Err(format!(
+            "이 PC는 탈리 접속을 {bind} 로만 받게 설정돼 있어 {relay_ip} 로 오는 탈리를 받지 못합니다. '네트워크' 화면의 '탈리 접속을 받을 네트워크'에서 '모든 네트워크 (권장)' 또는 {relay_ip} 를 고르세요."
+        ));
+    }
+    Ok(())
+}
+
+/// 이 PC로 연결에 쓸 주소가 이 PC의 주소이고 [`check_destination`]을 통과하는지 확인한다.
+pub fn check_relay(snapshot: &Snapshot, relay_ip: &str) -> Result<Ipv4Addr, String> {
+    let ip = parse("이 PC 주소", relay_ip)?;
+    if !snapshot.network.addrs.iter().any(|addr| addr.ip == ip) {
+        return Err(format!(
+            "{ip} 은(는) 지금 이 PC의 주소가 아닙니다. 탈리와 같은 네트워크에 연결된 이 PC 주소를 고르세요."
+        ));
+    }
+    check_destination(snapshot, ip)?;
+    Ok(ip)
 }
 
 /// 시험 1대의 도착을 기다리는 기록.
@@ -456,6 +595,7 @@ mod tests {
             discovery: false,
             netwatch: false,
             tally_probe_port: None,
+            link_port: Some(0),
             ..tallybridge_engine::EngineOptions::default()
         })
         .unwrap();
@@ -644,17 +784,212 @@ mod tests {
         );
     }
 
+    /// 탈리 서버가 열려 있는(Listening) 스냅샷에 주소 목록과 묶인 주소를 넣는다.
+    fn listening(addrs: Vec<LocalAddr>, bind: Ipv4Addr) -> Snapshot {
+        let mut snap = snapshot();
+        snap.network.addrs = addrs;
+        snap.server.bind_ip = bind;
+        snap.server.socket = tallybridge_engine::ServerState::Listening;
+        snap
+    }
+
     #[test]
     fn relay_must_be_an_address_of_this_pc() {
-        let addrs = vec![addr("en0", "192.168.0.20", 24)];
+        let snap = listening(vec![addr("en0", "192.168.0.20", 24)], Ipv4Addr::UNSPECIFIED);
         assert_eq!(
-            check_relay(&addrs, "192.168.0.20").unwrap(),
+            check_relay(&snap, "192.168.0.20").unwrap(),
             ip("192.168.0.20")
         );
-        assert!(check_relay(&addrs, "192.168.0.21")
+        assert!(check_relay(&snap, "192.168.0.21")
             .unwrap_err()
             .contains("이 PC의 주소가 아닙니다"));
-        assert!(check_relay(&addrs, "192.168.0.256").is_err());
+        assert!(check_relay(&snap, "192.168.0.256").is_err());
+    }
+
+    #[test]
+    fn r5_02_relay_must_be_an_address_the_tally_server_receives_on() {
+        let addrs = vec![
+            addr("en0", "192.168.0.20", 24),
+            addr("utun4", "100.64.1.2", 32),
+        ];
+        // 탈리 접속을 Tailscale 주소로만 받게 묶어 두었으면 랜 주소를 탈리에 넣어도 받지 못한다.
+        assert!(check_relay(&listening(addrs.clone(), ip("100.64.1.2")), "192.168.0.20").is_err());
+        // Tailscale 주소는 탈리에 넣을 값이 아니다(모든 네트워크로 받아도).
+        let any = listening(addrs.clone(), Ipv4Addr::UNSPECIFIED);
+        assert!(check_relay(&any, "100.64.1.2").is_err());
+        assert_eq!(
+            check_relay(&any, "192.168.0.20").unwrap(),
+            ip("192.168.0.20")
+        );
+        assert_eq!(
+            check_relay(&listening(addrs, ip("192.168.0.20")), "192.168.0.20").unwrap(),
+            ip("192.168.0.20")
+        );
+    }
+
+    #[test]
+    fn r6_01_relay_needs_a_listening_tally_server() {
+        // UDP 9910을 다른 프로그램이 쓰고 있어 탈리 서버가 열리지 않았다(시도한 주소는 0.0.0.0 그대로).
+        let mut snap = listening(vec![addr("en0", "192.168.0.20", 24)], Ipv4Addr::UNSPECIFIED);
+        snap.server.socket = tallybridge_engine::ServerState::BindFailed {
+            kind: tallybridge_engine::BindErrorKind::AddrInUse,
+            message: "UDP 9910 사용 중".into(),
+        };
+        assert!(
+            check_relay(&snap, "192.168.0.20").is_err(),
+            "탈리 서버가 열려 있지 않으면 이 PC로 연결하면 안 된다"
+        );
+        assert!(check_destination(&snap, ip("192.168.0.20")).is_err());
+        // 다른 장소의 중계 PC 주소는 이 PC의 9910과 상관없다(장소 이동). 탈리가 닿지 못하는 주소만 막는다.
+        assert!(check_destination(&snap, ip("192.168.50.10")).is_ok());
+        assert!(check_destination(&snap, ip("100.70.0.9")).is_err());
+    }
+
+    #[test]
+    fn r7_01_relink_destination_must_still_be_a_receivable_address_of_this_pc() {
+        // 미리보기 때 고른 이 PC의 랜 주소가 DHCP 갱신 등으로 사라졌다. 이 PC로 연결은 그 주소로 보내면 안 된다.
+        let snap = listening(vec![addr("en0", "192.168.0.21", 24)], Ipv4Addr::UNSPECIFIED);
+        assert!(check_destination_for(PlanKind::Relink, &snap, ip("192.168.0.20")).is_err());
+        assert!(check_destination_for(PlanKind::Relink, &snap, ip("192.168.0.21")).is_ok());
+        // 장소 이동·복구는 다른 장소의 중계 PC일 수 있어 같은 주소를 막지 않는다(일반 규칙).
+        assert!(check_destination_for(PlanKind::Move, &snap, ip("192.168.0.20")).is_ok());
+        // 복구도 장소 이동과 같이 탈리가 닿을 수 없는 주소(Tailscale 등)는 막는다.
+        assert!(check_destination_for(PlanKind::Recovery, &snap, ip("100.64.3.4")).is_err());
+    }
+
+    #[test]
+    fn r8_02_live_guard_reads_the_current_os_addresses() {
+        // 보내기 직전 고리는 2초 사본이 아니라 지금의 OS 주소 목록으로 판정한다. 이 PC에 없는 주소(문서용 예시 대역)는
+        // 이 PC로 연결 목적지가 될 수 없고, Tailscale 주소는 어떤 이동에서도 막는다.
+        let engine = tallybridge_engine::Engine::start(tallybridge_engine::EngineOptions {
+            persist: false,
+            tally_port: 0,
+            discovery: false,
+            netwatch: false,
+            tally_probe_port: None,
+            link_port: None,
+            ..tallybridge_engine::EngineOptions::default()
+        })
+        .unwrap();
+        let guard = live_destination_guard(engine.handle());
+        assert!(
+            guard(PlanKind::Relink, ip("192.168.0.53"), ip("192.0.2.77"))
+                .unwrap_err()
+                .contains("지금 이 PC에 없습니다")
+        );
+        assert!(guard(PlanKind::Move, ip("192.168.0.53"), ip("100.64.9.9")).is_err());
+        assert!(guard(PlanKind::Move, ip("192.168.0.53"), ip("192.0.2.77")).is_ok());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn r11_01_a_requested_bind_change_blocks_the_old_destination_immediately() {
+        // 바인딩 변경을 요청한(성공을 돌려준) 바로 그 순간부터, 탈리 서버가 새 소켓을 게시하기 전이라도 옛 목적지로는
+        // 보내지 않는다(요청한 바인딩 ≠ 적용된 바인딩이면 전환 중으로 거부).
+        let Some(lan) = tallybridge_engine::list_ipv4().and_then(|addrs| {
+            addrs
+                .into_iter()
+                .find(|a| {
+                    !a.ip.is_loopback()
+                        && !a.link_local
+                        && !tallybridge_engine::link::is_tailscale(a.ip)
+                })
+                .map(|a| a.ip)
+        }) else {
+            eprintln!("이 PC에 랜 주소가 없어 건너뜀");
+            return;
+        };
+        let engine = tallybridge_engine::Engine::start(tallybridge_engine::EngineOptions {
+            persist: false,
+            tally_port: 0,
+            discovery: false,
+            netwatch: false,
+            tally_probe_port: None,
+            link_port: None,
+            ..tallybridge_engine::EngineOptions::default()
+        })
+        .unwrap();
+        let handle = engine.handle();
+        let started = std::time::Instant::now();
+        while handle.snapshot().server.socket != tallybridge_engine::ServerState::Listening
+            && started.elapsed() < std::time::Duration::from_secs(3)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let guard = live_destination_guard(handle.clone());
+        assert!(
+            guard(PlanKind::Relink, ip("192.168.0.53"), lan).is_ok(),
+            "전체 바인딩이면 랜 주소로 보낼 수 있다"
+        );
+        // 루프백으로만 받게 바꾼다. 바로 다음 판정은 (적용 전이든 후든) 랜 주소를 거부해야 한다.
+        handle.set_bind_interface(Ipv4Addr::LOCALHOST);
+        assert!(
+            guard(PlanKind::Relink, ip("192.168.0.53"), lan).is_err(),
+            "바인딩 변경을 요청한 뒤에는 옛 목적지로 보내지 않는다"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn r6_03_a_tally_pointing_at_a_tailscale_address_of_this_pc_is_not_pointing_here() {
+        // 탈리가 이 PC의 Tailscale 주소를 보고 있다: 이 PC 주소이긴 하지만 탈리는 거기로 붙을 수 없다.
+        let mut snap = snapshot();
+        snap.network.addrs = vec![
+            addr("en0", "192.168.0.20", 24),
+            addr("utun4", "100.64.1.2", 32),
+        ];
+        assert!(points_here(&snap, ip("192.168.0.20")));
+        assert!(
+            !points_here(&snap, ip("100.64.1.2")),
+            "받지 않는 이 PC 주소를 보는 탈리는 고칠 수 있어야 한다"
+        );
+    }
+
+    #[test]
+    fn r7_every_tally_writer_is_called_only_inside_the_guards() {
+        // tally-config에서 탈리에 쓰는 공개 함수(pub async fn send…)를 소스에서 기계적으로 모은다.
+        let library = [
+            include_str!("../../../crates/tally-config/src/mover.rs"),
+            include_str!("../../../crates/tally-config/src/recovery.rs"),
+        ];
+        let mut writers: Vec<String> = Vec::new();
+        for source in library {
+            for line in source.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("pub async fn send") {
+                    let name = format!("send{}", &rest[..rest.find('(').unwrap()]);
+                    writers.push(name);
+                }
+            }
+        }
+        writers.sort();
+        writers.dedup();
+        assert_eq!(
+            writers,
+            vec!["send", "send_one", "send_rest", "send_trial"],
+            "tally-config의 탈리 전송 함수 목록이 바뀌었다. 새 함수도 보내기 직전 검사를 거치게 하라"
+        );
+        // 앱에서 그 함수들을 부르는 곳은 모두 보내기 직전 검사 함수(guarded_send, guarded_recovery_send) 안에만 있어야 한다.
+        let commands = include_str!("commands.rs");
+        let guard_spans: Vec<(usize, usize)> =
+            ["async fn guarded_send(", "async fn guarded_recovery_send("]
+                .iter()
+                .filter_map(|head| {
+                    let start = commands.find(head)?;
+                    Some((start, start + commands[start..].find("\n}\n")?))
+                })
+                .collect();
+        for name in &writers {
+            let call = format!(".{name}(");
+            for (at, _) in commands.match_indices(&call) {
+                assert!(
+                    guard_spans
+                        .iter()
+                        .any(|(start, end)| (*start..*end).contains(&at)),
+                    "commands.rs {at}번째 글자의 {call} 호출이 보내기 직전 검사 밖에 있다"
+                );
+            }
+        }
     }
 
     #[test]

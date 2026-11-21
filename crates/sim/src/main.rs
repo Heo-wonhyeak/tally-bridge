@@ -5,10 +5,14 @@
 //! tallysim engine     --atem 127.0.0.1:19910 --tally-port 9910 --same-ip-tallies
 //! tallysim fake-tally --server 127.0.0.1:9910 --count 8
 //! tallysim bench      --tallies 8,20,40 --changes 300 --loss 0,0.1,0.3
+//! tallysim bench      --tallies 8 --loss 0,0.1 --link          # 단독과 두 대 경유를 나란히
+//! tallysim engine     --atem 127.0.0.1:19910 --tally-port 29910 --link-port 29911 --no-discovery --send
+//! tallysim engine     --link 127.0.0.1:29911 --tally-port 39910 --link-port 39911 --no-discovery
 //! tallysim fake-site  --numbers 1,2,4 --web-port 18080
 //! tallysim fake-site  --numbers 3,4 --waiting 3,4 --decoys 192.168.0.1 --silent 192.168.0.9
 //! ```
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -52,6 +56,10 @@ enum Cmd {
         /// 덤프 채움 패킷 수.
         #[arg(long, default_value_t = 30)]
         filler: usize,
+        /// 제품명(`_pin`)이 든 첫 덤프 패킷만 보내고 다음 패킷을 1시간 붙잡는다(장비는 확인되지만 초기 동기화를
+        /// 마치지 못하는 ATEM 흉내).
+        #[arg(long)]
+        stall_after_name: bool,
     },
     /// 가짜 탈리 N대를 띄운다.
     FakeTally {
@@ -86,6 +94,36 @@ enum Cmd {
         /// 엔진 기본 동작인 "같은 IP의 옛 세션 교체"를 꺼서 가짜 탈리끼리 밀어내지 않게 한다.
         #[arg(long)]
         same_ip_tallies: bool,
+        /// 다른 TallyBridge(보내는 쪽)에서 받는다("IP" 또는 "IP:포트"). `--atem`과 함께 쓰지 않는다.
+        #[arg(long)]
+        link: Option<String>,
+        /// 두 대 연동 포트(보내는 쪽 역할). 0이면 빈 포트, 기본 9911.
+        #[arg(long, default_value_t = 9911)]
+        link_port: u16,
+        /// 상대 화면에 보일 이 PC 이름.
+        #[arg(long)]
+        name: Option<String>,
+        /// 받는 PC에 함께 보낼 카메라 이름("1=와이드,2=설교단").
+        #[arg(long)]
+        labels: Option<String>,
+        /// 번호 매핑("1=3,3=1": 탈리 1 ← 입력 3, 탈리 3 ← 입력 1). ATEM에 연결된 뒤 적용한다.
+        #[arg(long)]
+        mapping: Option<String>,
+        /// 연동 프로토콜 버전(버전 불일치 시험용).
+        #[arg(long)]
+        link_proto: Option<u16>,
+        /// 받아 주는 상대 연동 프로토콜 하한(버전 불일치 시험용).
+        #[arg(long)]
+        link_min_proto: Option<u16>,
+        /// 상대에게 알릴 앱 버전(버전 불일치 시험용).
+        #[arg(long)]
+        app_version: Option<String>,
+        /// '이 PC에서 보내기'를 켠다(보내는 쪽 역할, 기본 꺼짐).
+        #[arg(long)]
+        send: bool,
+        /// mDNS 검색을 끈다(같은 네트워크의 실제 ATEM에 저절로 붙지 않게, 시험 때 켠다).
+        #[arg(long)]
+        no_discovery: bool,
     },
     /// 앱 화면 확인용 가짜 탈리 세트: 탈리마다 이 PC의 서로 다른 주소에서 접속하고, 같은 주소에
     /// 설정 웹 페이지를 띄운다. 앱에 넣을 환경 변수를 찍는다. 이 PC 밖으로는 아무것도 보내지 않는다.
@@ -156,7 +194,26 @@ enum Cmd {
         /// 결과를 JSON 줄로 찍는다.
         #[arg(long)]
         json: bool,
+        /// 두 대 연동 경로(ATEM → 보내는 엔진 → 링크 → 받는 엔진 → 탈리)도 함께 재서 단독과 나란히 찍는다.
+        #[arg(long)]
+        link: bool,
     },
+}
+
+/// "1=와이드,2=설교단" 모양을 읽는다.
+fn parse_pairs(text: &str) -> Result<BTreeMap<u8, String>, String> {
+    let mut out = BTreeMap::new();
+    for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (key, value) = part
+            .split_once('=')
+            .ok_or_else(|| format!("\"번호=값\" 모양이 아닙니다: {part}"))?;
+        let key: u8 = key
+            .trim()
+            .parse()
+            .map_err(|_| format!("번호가 아닙니다: {key}"))?;
+        out.insert(key, value.trim().to_string());
+    }
+    Ok(out)
 }
 
 fn main() -> ExitCode {
@@ -212,6 +269,7 @@ async fn run(command: Cmd) -> Result<(), String> {
             loss,
             auto_ms,
             filler,
+            stall_after_name,
         } => {
             let atem = FakeAtem::start(FakeAtemConfig {
                 bind,
@@ -220,6 +278,7 @@ async fn run(command: Cmd) -> Result<(), String> {
                 inputs: inputs.clamp(1, 40),
                 loss,
                 filler_packets: filler,
+                withhold_dump_packet: stall_after_name.then_some((1, Duration::from_secs(3600))),
                 ..FakeAtemConfig::default()
             })
             .await
@@ -295,19 +354,64 @@ async fn run(command: Cmd) -> Result<(), String> {
             mode,
             status_ms,
             same_ip_tallies,
+            link,
+            link_port,
+            name,
+            labels,
+            mapping,
+            link_proto,
+            link_min_proto,
+            app_version,
+            send,
+            no_discovery,
         } => {
+            if atem.is_some() && link.is_some() {
+                return Err("--atem과 --link는 함께 쓸 수 없습니다(한 번에 한 출처).".into());
+            }
+            let defaults = EngineOptions::default();
             let engine = Engine::start(EngineOptions {
                 persist: false,
                 tally_port,
                 replace_same_ip_sessions: !same_ip_tallies,
-                ..EngineOptions::default()
+                discovery: !no_discovery,
+                link_port: Some(link_port),
+                link_name: name,
+                link_proto_version: link_proto.unwrap_or(defaults.link_proto_version),
+                link_min_peer_proto: link_min_proto.unwrap_or(defaults.link_min_peer_proto),
+                link_app_version: app_version.unwrap_or(defaults.link_app_version.clone()),
+                link_send: Some(send),
+                ..defaults
             })
             .map_err(|e| e.to_string())?;
             if let Some(mode) = parse_mode(mode.as_deref())? {
                 engine.set_mode(mode);
             }
+            if let Some(labels) = labels.as_deref() {
+                engine.set_link_labels(None, &parse_pairs(labels)?);
+            }
             if let Some(address) = atem {
                 engine.connect(&address).map_err(|e| e.to_string())?;
+                if let Some(mapping) = mapping.as_deref() {
+                    let pairs = parse_pairs(mapping)?;
+                    // 장비를 알아야 매핑을 저장할 수 있다.
+                    for _ in 0..100 {
+                        if engine.snapshot().mapping.profile_key.is_some() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    for (slot, input) in pairs {
+                        let input: u16 = input
+                            .parse()
+                            .map_err(|_| format!("입력 번호가 아닙니다: {input}"))?;
+                        engine
+                            .set_mapping_entry(slot, input)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            if let Some(address) = link {
+                engine.connect_link(&address).map_err(|e| e.to_string())?;
             }
             loop {
                 tokio::time::sleep(Duration::from_millis(status_ms.max(100))).await;
@@ -319,8 +423,25 @@ async fn run(command: Cmd) -> Result<(), String> {
                     .filter(|(_, f)| **f != 0)
                     .map(|(i, f)| format!("{}={f}", i + 1))
                     .collect();
+                let link = match &s.link.source {
+                    Some(source) => format!(
+                        "받는 중 {:?} {:?} 경고 {:?}",
+                        source.state,
+                        source.problem.as_ref().map(|p| p.code),
+                        source.warnings.iter().map(|w| w.code).collect::<Vec<_>>()
+                    ),
+                    None => format!(
+                        "연동 포트 {}:{} 받는 PC {}대",
+                        match s.link.socket {
+                            tallybridge_engine::ServerState::Listening => "열림",
+                            _ => "닫힘",
+                        },
+                        s.link.port,
+                        s.link.receivers.len()
+                    ),
+                };
                 println!(
-                    "ATEM {:?} {:?} {} | 서버 {:?}:{} 세션 {} | 모드 {:?} | 켜짐 [{}]",
+                    "ATEM {:?} {:?} {} | 서버 {:?}:{} 세션 {} | 모드 {:?} | 켜짐 [{}] | {link}",
                     s.atem.state,
                     s.atem.target.map(|t| t.socket_addr()),
                     s.atem.product_name.as_deref().unwrap_or("-"),
@@ -371,11 +492,14 @@ async fn run(command: Cmd) -> Result<(), String> {
             hello_resend_ms,
             mode,
             json,
+            link,
         } => {
             let mode = parse_mode(mode.as_deref())?;
+            let paths: &[bool] = if link { &[false, true] } else { &[false] };
             if !json {
                 println!(
-                    "{:>5} {:>6} {:>6} {:>6} {:>8} {:>8} {:>9} {:>9} {:>9} {:>9} {:>9}",
+                    "{:>6} {:>5} {:>6} {:>6} {:>6} {:>8} {:>8} {:>9} {:>9} {:>9} {:>9} {:>9}",
+                    "경로",
                     "모드",
                     "탈리",
                     "유실",
@@ -398,7 +522,7 @@ async fn run(command: Cmd) -> Result<(), String> {
                 }
             }
             for (loss, count, seed) in combos {
-                {
+                for &via_link in paths {
                     let report = bench::run(BenchConfig {
                         tallies: count,
                         inputs: count.clamp(4, 40),
@@ -408,6 +532,7 @@ async fn run(command: Cmd) -> Result<(), String> {
                         seed,
                         hello_resend: hello_resend_ms.map(Duration::from_millis),
                         mode,
+                        via_link,
                     })
                     .await?;
                     if json {
@@ -415,7 +540,8 @@ async fn run(command: Cmd) -> Result<(), String> {
                         println!("{line}");
                     } else {
                         println!(
-                            "{:>5} {:>6} {:>6.2} {:>6} {:>8} {:>8} {:>9.3} {:>9.3} {:>9.3} {:>9.3} {:>9.0}",
+                            "{:>6} {:>5} {:>6} {:>6.2} {:>6} {:>8} {:>8} {:>9.3} {:>9.3} {:>9.3} {:>9.3} {:>9.0}",
+                            if report.path == "link" { "두대" } else { "단독" },
                             match report.mode {
                                 Mode::Me1 => "me1",
                                 Mode::Tlin => "tlin",

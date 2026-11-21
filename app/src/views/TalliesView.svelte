@@ -6,11 +6,15 @@
     camFull,
     duplicateNumbers,
     expectedOf,
+    inputCount,
+    expectedSummary,
     missingNumbers,
+    productOf,
     signalOf,
     UNSTABLE_SILENCE_MS,
     WEAK_SIGNAL_DBM,
   } from "../lib/domain";
+  import { receiverNumbersText, receiverTallyText, talliesHint } from "../lib/link";
   import { app } from "../lib/state.svelte";
   import Banner from "../components/Banner.svelte";
   import WarnStrip from "../components/WarnStrip.svelte";
@@ -19,9 +23,11 @@
   const expected = $derived(expectedOf(app.ui));
   const missing = $derived(missingNumbers(snap, app.ui));
   const duplicates = $derived(duplicateNumbers(snap));
-  const deviceName = $derived(snap.atem.product_name);
+  const hint = $derived(talliesHint(snap));
+  const summary = $derived(expectedSummary(snap, app.ui));
+  const deviceName = $derived(productOf(snap));
   const choices = $derived(
-    Array.from({ length: Math.min(snap.atem.input_count ?? Math.max(8, ...expected), 40) }, (_, i) => i + 1),
+    Array.from({ length: Math.min(inputCount(snap) ?? Math.max(8, ...expected), 40) }, (_, i) => i + 1),
   );
 
   const rows = $derived.by(() => {
@@ -32,9 +38,16 @@
   });
 
   async function toggle(n: number) {
-    const next = expected.includes(n) ? expected.filter((x) => x !== n) : [...expected, n];
-    const ui = await app.run(() => api.setExpected(next));
-    if (ui) app.ui = ui;
+    // 지금 장비의 화면 설정을 바탕으로만 고친다(장비가 바뀐 직후 예전 장비의 목록으로 새 장비 설정을 덮지 않게).
+    const own = app.uiForCurrentDevice;
+    if (!own?.device_key) {
+      app.showToast("장비 설정을 불러오는 중입니다. 잠시 뒤 다시 누르세요.");
+      return;
+    }
+    const current = own.device.ui.expected ?? [];
+    const next = current.includes(n) ? current.filter((x) => x !== n) : [...current, n];
+    const ui = await app.run(() => api.setExpected(next, own.device_key!));
+    app.acceptUi(ui);
   }
 </script>
 
@@ -52,8 +65,21 @@
     {rows.filter((d) => d.tally_no === n && d.active_sessions > 0).map((d) => d.ip).join(", ")} 이(가) 같은 번호입니다. 같은 카메라의 불을 함께 켭니다. 의도한 것이 아니면 한 대의 탈리 번호를 바꾸세요.
   </Banner>
 {/each}
-{#if missing.length === 0 && duplicates.length === 0 && expected.length > 0}
+{#if summary.allConfirmed && duplicates.length === 0}
   <Banner kind="info" title="있어야 하는 탈리가 모두 접속해 있습니다">{expected.length}대 중 {expected.length}대 접속</Banner>
+{:else if summary.pending.length > 0 && missing.length === 0}
+  <Banner kind="info" title="있어야 하는 탈리를 확인하는 중입니다">
+    {expected.length}대 중 {summary.confirmed.length}대 확인 · {summary.pending.map((n) => camFull(app.ui, n)).join(", ")}는 아직 확인 중입니다(탈리 번호를 읽는 중이거나 받는 PC가 알려 오는 중).
+  </Banner>
+{/if}
+
+{#if snap.link.receivers.length > 0}
+  <Banner kind="info" title="두 대 연결로 보내는 중: 탈리는 받는 PC에 붙어 있습니다">
+    {#each snap.link.receivers as r (`${r.ip}:${r.port}`)}
+      <div>{r.name}({r.ip}) — 탈리 {receiverTallyText(r)}{r.reported ? " 접속" : ""}{receiverNumbersText(r) ? ` (${receiverNumbersText(r)})` : ""}</div>
+    {/each}
+    <div class="small">'있어야 하는 탈리' 판정은 받는 PC가 알려 준 접속 정보로 합니다. 아래 표는 이 PC에 직접 붙은 탈리입니다.</div>
+  </Banner>
 {/if}
 
 <div class="spread" style="margin-top:28px;margin-bottom:12px">
@@ -94,15 +120,13 @@
         </tr>
       {:else}
         {#if missing.length === 0}
-          <tr><td colspan="6" class="sub">아직 접속한 탈리가 없습니다. 탈리 설정의 'ATEM switcher IP'에 이 PC의 주소가 들어 있는지 확인하세요(네트워크 화면).</td></tr>
+          <tr><td colspan="6" class="sub" data-tallies-empty>{hint.empty}</td></tr>
         {/if}
       {/each}
     </tbody>
   </table>
 </div>
-<p class="sub small" style="margin-top:10px">
-  목록에 없는 탈리가 있나요? 와이파이에는 붙어 있지만 예전 중계기 주소를 보고 있는 탈리는 여기 나오지 않습니다. '탈리 찾기'로 같은 네트워크에서 찾아 이 PC로 연결할 수 있습니다.
-</p>
+<p class="sub small" style="margin-top:10px">{hint.footer}</p>
 <p class="sub small" style="margin-top:6px">
   <b>신호 약함</b> = 와이파이 세기가 {WEAK_SIGNAL_DBM} dBm보다 약함(탈리를 공유기 가까이로).
   <b>불안정</b> = {UNSTABLE_SILENCE_MS / 1000}초 넘게 응답이 없거나, 다시 보낸 횟수가 많거나, 최근에 끊김(세기는 괜찮아도 생길 수 있음).

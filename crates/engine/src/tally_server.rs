@@ -74,6 +74,8 @@ pub(crate) struct DeviceRow {
 pub(crate) struct ServerInner {
     pub socket: ServerState,
     pub bind_ip: Ipv4Addr,
+    /// 지금 게시한 소켓 상태가 따르는 바인딩 요청 세대([`BindSpec::generation`]).
+    pub generation: u64,
     pub port: u16,
     pub clients: Vec<ClientRow>,
     pub devices: Vec<DeviceRow>,
@@ -91,6 +93,7 @@ impl ServerShared {
             inner: Mutex::new(ServerInner {
                 socket: ServerState::Starting,
                 bind_ip: spec.ip,
+                generation: spec.generation,
                 port: spec.port,
                 clients: Vec::new(),
                 devices: Vec::new(),
@@ -601,6 +604,7 @@ fn set_socket_state(ctx: &ServerCtx, spec: BindSpec, port: u16, state: ServerSta
         let changed = inner.socket != state || inner.bind_ip != spec.ip || inner.port != port;
         inner.socket = state.clone();
         inner.bind_ip = spec.ip;
+        inner.generation = spec.generation;
         inner.port = port;
         changed
     };

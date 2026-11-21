@@ -22,6 +22,8 @@ pub fn sim_engine_options() -> EngineOptions {
         netwatch: false,
         tally_probe_port: None,
         replace_same_ip_sessions: false,
+        // 두 대 연동 포트도 빈 포트로 연다(같은 PC에서 엔진 여러 개를 띄운다).
+        link_port: Some(0),
         ..EngineOptions::default()
     }
 }

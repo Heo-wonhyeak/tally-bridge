@@ -1,5 +1,7 @@
 // 경고 띠에 보일 것들. 급한 것부터 줄을 세운다(맨 앞 1개만 보이고 나머지는 "외 n건"으로 접힌다).
-import { camFull, duplicateNumbers, missingNumbers } from "./domain";
+// 확장자를 붙여 node 시험(tests/*.test.mjs)에서도 그대로 읽힌다.
+import { camFull, duplicateNumbers, missingNumbers, remoteMode } from "./domain.ts";
+import { linkMessages } from "./link.ts";
 import type { Screen } from "./state.svelte";
 import type { Snapshot, UiView } from "./types";
 
@@ -20,16 +22,41 @@ export function addrSignature(snapshot: Snapshot): string {
 export function warningsOf(snapshot: Snapshot, ui: UiView | null, ackedAddrs: string | null): Warning[] {
   const list: Warning[] = [];
   const socket = snapshot.server.socket;
+  // 두 대 연결로 보내는 중이면 탈리는 받는 PC에 붙는다. 이 PC의 9910 문제는 이 PC에 직접 붙는 탈리에만 해당한다.
+  const remote = remoteMode(snapshot);
   if (socket.state === "bind_failed") {
-    list.push({
-      id: "bind",
-      kind: "red",
-      title: "탈리가 접속할 수 없습니다",
-      body: `탈리를 받는 포트(UDP ${snapshot.server.port})를 열지 못했습니다. 지금은 어떤 탈리에도 불이 들어오지 않습니다.`,
-      go: "network",
-      label: "해결 방법 보기",
-    });
+    list.push(
+      remote
+        ? {
+            id: "bind",
+            kind: "yellow",
+            title: "이 PC의 탈리 접속 포트를 열지 못했습니다",
+            body: `이 PC에 직접 붙는 탈리는 접속할 수 없습니다(UDP ${snapshot.server.port}). 두 대 연결로 받는 PC에 붙은 탈리는 이 문제와 상관없이 받는 PC를 통해 계속 동작합니다.`,
+            go: "network",
+            label: "해결 방법 보기",
+          }
+        : {
+            id: "bind",
+            kind: "red",
+            title: "탈리가 접속할 수 없습니다",
+            body: `탈리를 받는 포트(UDP ${snapshot.server.port})를 열지 못했습니다. 지금은 이 PC에 붙는 어떤 탈리에도 불이 들어오지 않습니다.`,
+            go: "network",
+            label: "해결 방법 보기",
+          },
+    );
   }
+  // 두 대 연결: 급한 것(빨강)은 ATEM 경고와 같은 자리에, 노랑은 뒤에 둔다.
+  const link = linkMessages(snapshot).map(
+    (message): Warning => ({
+      id: message.id,
+      kind: message.kind,
+      title: message.title,
+      body: message.body,
+      go: "link",
+      label: "해결 방법 보기",
+    }),
+  );
+  list.push(...link.filter((w) => w.kind === "red"));
   const atem = snapshot.atem;
   if (atem.target && (atem.state === "reconnecting" || atem.state === "connecting" || atem.state === "full")) {
     list.push({
@@ -42,7 +69,8 @@ export function warningsOf(snapshot: Snapshot, ui: UiView | null, ackedAddrs: st
     });
   }
   const missing = missingNumbers(snapshot, ui);
-  if (missing.length > 0 && socket.state !== "bind_failed") {
+  // 단독 운용에서 9910이 막혔으면 미접속은 그 결과라 따로 알리지 않는다. 받는 PC 보고로 판단할 때는 그대로 알린다.
+  if (missing.length > 0 && (remote || socket.state !== "bind_failed")) {
     list.push({
       id: "missing",
       kind: "red",
@@ -123,5 +151,6 @@ export function warningsOf(snapshot: Snapshot, ui: UiView | null, ackedAddrs: st
       label: "번호 매핑 보기",
     });
   }
+  list.push(...link.filter((w) => w.kind === "yellow"));
   return list;
 }

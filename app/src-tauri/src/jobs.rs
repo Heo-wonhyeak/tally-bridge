@@ -225,6 +225,8 @@ pub struct JobView {
     pub site_name: Option<String>,
     /// 지금 탈리로 보내는 중인지.
     pub busy: bool,
+    /// 진행 중인 일괄 전송의 실행 번호(없으면 `None`).
+    pub rest_run: Option<u64>,
     /// 시험으로 보낸 탈리의 순번.
     pub trial_index: Option<usize>,
     /// 시험 이동을 사용자가 확인했는지.
@@ -314,6 +316,8 @@ pub struct Job {
     site_revision: Option<u64>,
     /// 이 PC로 연결: 시험 1대의 도착을 기다리는 기록(보낼 때의 접속 목록).
     arrival: Mutex<Option<crate::finder::ArrivalWatch>>,
+    /// 일괄 전송 실행과 멈춤 요청(실행 번호로 묶는다. 한 잠금 안에서 기록·확인·소비한다).
+    rest: Mutex<RestRun>,
     /// '이 PC로 연결'을 되돌리는 작업인지.
     reverts_relink: AtomicBool,
 }
@@ -357,6 +361,58 @@ impl Job {
     }
 
     /// 도착 기다리기 기록을 읽고 고친다.
+    /// 실행 번호 `run`의 일괄 전송을 멈추라고 한다. 화면이 '나머지 보내기'를 누를 때 만든 번호를 그대로 쓰므로,
+    /// 서버가 그 실행을 시작하기 전에 온 요청도 그 실행에 적용되고(지워지지 않음), 끝난 실행의 늦은 요청은 다음
+    /// 실행(다른 번호)에 남지 않는다.
+    pub fn request_stop(&self, run: u64) {
+        let mut rest = lock(&self.rest);
+        // 끝난 실행의 늦은 요청은 버린다(다른 실행의 멈춤을 덮지도, 남지도 않는다).
+        if rest.finished.contains(&run) {
+            return;
+        }
+        rest.stops.insert(run);
+        // 시작하지 않은 실행의 요청이 쌓이지 않게 오래된 것부터 버린다(진행 중인 실행의 요청은 지킨다).
+        while rest.stops.len() > REST_MEMORY {
+            let Some(oldest) = rest
+                .stops
+                .iter()
+                .copied()
+                .find(|r| Some(*r) != rest.current)
+            else {
+                break;
+            };
+            rest.stops.remove(&oldest);
+        }
+    }
+
+    /// 실행 번호 `run`의 일괄 전송을 시작한다(그 번호로 먼저 온 멈춤 요청은 그대로 둔다).
+    pub fn begin_rest(&self, run: u64) {
+        lock(&self.rest).current = Some(run);
+    }
+
+    /// 실행 `run`을 멈춰야 하는지.
+    pub fn stop_pending(&self, run: u64) -> bool {
+        lock(&self.rest).stops.contains(&run)
+    }
+
+    /// 실행 `run`을 끝낸다. 그 실행에 대한 멈춤 요청을 소비한다(다른 실행의 요청은 그대로 둔다).
+    pub fn finish_rest(&self, run: u64) {
+        let mut rest = lock(&self.rest);
+        if rest.current == Some(run) {
+            rest.current = None;
+        }
+        rest.stops.remove(&run);
+        rest.finished.push_back(run);
+        while rest.finished.len() > REST_MEMORY {
+            rest.finished.pop_front();
+        }
+    }
+
+    /// 지금 진행 중인 일괄 전송의 실행 번호(화면을 다시 열었을 때 멈추기 버튼이 쓴다).
+    pub fn rest_run(&self) -> Option<u64> {
+        lock(&self.rest).current
+    }
+
     pub fn with_arrival<R>(
         &self,
         work: impl FnOnce(&mut Option<crate::finder::ArrivalWatch>) -> R,
@@ -409,6 +465,7 @@ impl Job {
             label: self.label.clone(),
             site_name: self.site_name.clone(),
             busy: self.is_busy(),
+            rest_run: self.rest_run(),
             trial_index: *lock(&self.trial_index),
             trial_confirmed,
             backup_id,
@@ -474,6 +531,7 @@ impl Reservation {
             trial_index: Mutex::new(None),
             site_revision: self.site_revision,
             arrival: Mutex::new(None),
+            rest: Mutex::new(RestRun::default()),
             reverts_relink: AtomicBool::new(false),
         });
         *lock(&self.slot.state) = Slot::Open(Arc::clone(&job));
@@ -565,10 +623,211 @@ impl JobSlot {
     }
 }
 
+/// 일괄 전송 실행 번호와 실행 번호별 멈춤 요청.
+#[derive(Debug, Default)]
+struct RestRun {
+    current: Option<u64>,
+    /// 멈춤을 요청받은 실행 번호들(아직 끝나지 않은 실행, 또는 곧 시작할 실행).
+    stops: std::collections::BTreeSet<u64>,
+    /// 끝난 실행 번호(최근 것만). 끝난 실행의 늦은 멈춤 요청은 기록하지 않는다.
+    finished: std::collections::VecDeque<u64>,
+}
+
+/// 기억해 둘 끝난 실행·대기 멈춤 수(화면이 실행마다 새 번호를 쓰므로 몇 개면 충분하다).
+const REST_MEMORY: usize = 16;
+
+/// 일괄 전송 루프. 대기 중인 탈리를 순서대로 `send`로 한 대씩 보낸다(`send`가 보내기 직전 검사를 한다).
+///
+/// - 다음 탈리를 보내기 전마다 `stop()`을 본다(멈추면 남은 탈리는 대기로 둔다). `pace`가 있으면(시뮬레이터
+///   화면 확인용) 탈리마다 그만큼 기다린 **뒤에** 멈춤을 본다.
+/// - 한 대의 결과가 목적지 거부(`Failed { DestinationRejected }`)면 거기서 멈추고 그 이유를 돌려준다(목적지가
+///   무효가 됐으니 남은 탈리도 같은 주소로 보내면 안 된다). 그 밖의 실패는 다음 탈리로 넘어간다.
+pub async fn run_rest<F, Fut>(
+    count: usize,
+    pending: impl Fn(usize) -> bool,
+    stop: impl Fn() -> bool,
+    pace: Option<std::time::Duration>,
+    mut send: F,
+) -> Result<(), String>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<tallybridge_tally_config::TallyMoveState, String>>,
+{
+    for index in 0..count {
+        if !pending(index) {
+            continue;
+        }
+        if let Some(pace) = pace {
+            tokio::time::sleep(pace).await;
+        }
+        if stop() {
+            tracing::info!("일괄 이동을 중간에 멈췄습니다");
+            break;
+        }
+        let state = send(index).await?;
+        if let tallybridge_tally_config::MoveStatus::Failed {
+            reason: tallybridge_tally_config::FailureReason::DestinationRejected { detail },
+            ..
+        } = &state.status
+        {
+            return Err(detail.clone());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn state(
+        status: tallybridge_tally_config::MoveStatus,
+    ) -> tallybridge_tally_config::TallyMoveState {
+        tallybridge_tally_config::TallyMoveState {
+            index: 0,
+            address: std::net::Ipv4Addr::new(192, 168, 0, 51),
+            tally_no: Some(1),
+            tally_name: None,
+            new_ip: None,
+            status,
+        }
+    }
+
+    #[tokio::test]
+    async fn r10_02_rest_stops_at_a_destination_rejection_and_leaves_the_rest_pending() {
+        // 보내기 직전 고리가 실제로 거부하면(세션은 Ok 안에 Failed{DestinationRejected}를 돌려준다) 일괄 전송은
+        // 거기서 멈추고 남은 탈리는 보내지 않는다.
+        let sent = std::sync::Mutex::new(Vec::new());
+        let outcome = run_rest(
+            3,
+            |_| true,
+            || false,
+            None,
+            |index| {
+                sent.lock().unwrap().push(index);
+                async move {
+                    Ok(state(if index == 0 {
+                        tallybridge_tally_config::MoveStatus::Failed {
+                            reason: tallybridge_tally_config::FailureReason::DestinationRejected {
+                                detail: "중계 PC 주소가 바뀌었습니다".into(),
+                            },
+                            request_sent: false,
+                        }
+                    } else {
+                        tallybridge_tally_config::MoveStatus::Pending
+                    }))
+                }
+            },
+        )
+        .await;
+        assert!(outcome.unwrap_err().contains("바뀌었습니다"));
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![0],
+            "거부 뒤 남은 탈리는 보내지 않는다"
+        );
+    }
+
+    #[test]
+    fn r11_02_stop_end_resend_does_not_cancel_the_next_run() {
+        // 멈춤 → 그 실행이 끝남 → 같은 멈춤 요청이 늦게 한 번 더 옴 → 다시 보내기: 새 실행은 멈추지 않는다.
+        let (body, _dir) = empty_session("stop-split");
+        let slot = Arc::new(JobSlot::default());
+        let job = slot.reserve("이 PC로 연결").unwrap().commit(
+            PlanKind::Relink,
+            "시험".into(),
+            None,
+            body,
+        );
+        job.begin_rest(1);
+        job.request_stop(1);
+        assert!(job.stop_pending(1));
+        job.finish_rest(1);
+        job.request_stop(1);
+        job.begin_rest(2);
+        assert!(
+            !job.stop_pending(2),
+            "처리한(끝난 실행의) 멈춤이 다음 실행을 멈추면 안 된다"
+        );
+        assert_eq!(job.view().rest_run, Some(2));
+        job.finish_rest(2);
+        assert_eq!(job.view().rest_run, None);
+    }
+
+    #[tokio::test]
+    async fn r12_01_a_stop_during_the_pace_prevents_the_next_send() {
+        // 멈춤은 탈리마다 기다린 뒤에 본다: 기다리는 사이 누른 멈추기로 그 탈리를 보내지 않는다.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        let sent = std::sync::Mutex::new(Vec::new());
+        run_rest(
+            2,
+            |_| true,
+            || stop.load(std::sync::atomic::Ordering::SeqCst),
+            Some(std::time::Duration::from_millis(120)),
+            |index| {
+                sent.lock().unwrap().push(index);
+                async move { Ok(state(tallybridge_tally_config::MoveStatus::Pending)) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn r12_02_a_late_stop_of_a_finished_run_does_not_clear_the_current_stop() {
+        // 실행 2 진행 중 stop(2)를 받은 뒤, 끝난 실행 1의 늦은 중복 stop(1)이 와도 실행 2는 멈춘다.
+        let (body, _dir) = empty_session("stop-late");
+        let slot = Arc::new(JobSlot::default());
+        let job = slot.reserve("이 PC로 연결").unwrap().commit(
+            PlanKind::Relink,
+            "시험".into(),
+            None,
+            body,
+        );
+        job.begin_rest(1);
+        job.finish_rest(1);
+        job.begin_rest(2);
+        job.request_stop(2);
+        job.request_stop(1);
+        assert!(job.stop_pending(2), "현재 실행의 멈춤이 지워지면 안 된다");
+        // 시작 전 선행 멈춤도 보존한다.
+        job.finish_rest(2);
+        job.request_stop(3);
+        job.request_stop(1);
+        job.begin_rest(3);
+        assert!(job.stop_pending(3));
+    }
+
+    #[test]
+    fn r10_03_a_stop_requested_before_the_loop_starts_is_kept() {
+        // 화면이 '나머지 보내기'를 누른 직후(서버가 일괄 전송 루프를 시작하기 전) 받은 멈춤 요청은 지워지지 않는다.
+        let (body, _dir) = empty_session("stop-gen");
+        let slot = Arc::new(JobSlot::default());
+        let job = slot.reserve("이 PC로 연결").unwrap().commit(
+            PlanKind::Relink,
+            "시험".into(),
+            None,
+            body,
+        );
+        job.request_stop(7);
+        job.begin_rest(7);
+        assert!(job.stop_pending(7), "이미 받은 멈춤 요청");
+        job.finish_rest(7);
+        job.begin_rest(8);
+        assert!(
+            !job.stop_pending(8),
+            "끝난 실행의 멈춤 요청은 다음 실행에 남지 않는다"
+        );
+    }
     use crate::fsutil::testing::temp_dir;
     use tallybridge_tally_config::{
         Addressing, BackupPasswordPolicy, BackupStore, Mover, MoverOptions, SiteProfile, TallyHttp,

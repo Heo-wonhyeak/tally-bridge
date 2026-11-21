@@ -2,7 +2,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api } from "./lib/api";
-  import { activeDevices, missingNumbers } from "./lib/domain";
+  import { activeDevices, currentMode, missingNumbers, remoteMode } from "./lib/domain";
   import { app, type Screen } from "./lib/state.svelte";
   import { warningsOf } from "./lib/warnings";
   import ConfirmDialog from "./components/ConfirmDialog.svelte";
@@ -10,6 +10,8 @@
   import TalliesView from "./views/TalliesView.svelte";
   import MappingView from "./views/MappingView.svelte";
   import NetworkView from "./views/NetworkView.svelte";
+  import LinkView from "./views/LinkView.svelte";
+  import { linkMessages, remoteTallySummary, sourceStatus } from "./lib/link";
   import MoveView from "./views/MoveView.svelte";
   import SettingsView from "./views/SettingsView.svelte";
   import HelpView from "./views/HelpView.svelte";
@@ -20,6 +22,7 @@
     ["tallies", "탈리 목록"],
     ["mapping", "이름·번호 매핑"],
     ["network", "네트워크"],
+    ["link", "PC 두 대 연결"],
     ["move", "탈리 장소 이동"],
     ["settings", "설정"],
   ];
@@ -32,6 +35,9 @@
         if (flow === "ui2") {
           const qa = await import("./qa-ui2");
           qa.run();
+        } else if (flow === "link-receiver" || flow === "link-sender") {
+          const qa = await import("./qa-link");
+          qa.run(flow);
         } else {
           const qa = await import("./qa");
           qa.run();
@@ -57,12 +63,18 @@
     if (warnings.some((w) => w.go === "network")) out.network = "!";
     if (snap.address_watch.conflicts.length > 0) out.move = "!";
     if (warnings.some((w) => w.go === "mapping")) out.mapping = "!";
+    if (linkMessages(snap).length > 0) out.link = "!";
     return out;
   });
 
   const atemLine = $derived.by(() => {
     const atem = app.snapshot?.atem;
     if (!atem) return { cls: "idle", text: "—" };
+    const source = app.snapshot?.link.source;
+    if (source) {
+      const status = sourceStatus(source);
+      return { cls: status.tone, text: status.short };
+    }
     if (atem.state === "connected") return { cls: "ok", text: "연결됨" };
     if (atem.state === "idle") return { cls: "idle", text: "연결 안 됨" };
     return { cls: "bad", text: "연결 중" };
@@ -92,9 +104,12 @@
         <button class:on={app.screen === "help"} onclick={() => app.go("help")} data-nav="help">도움말</button>
       </div>
       <div class="status">
-        <div><span>ATEM</span><b class="tone-{atemLine.cls}">{atemLine.text}</b></div>
-        <div><span>탈리</span><b>{activeDevices(app.snapshot).length}대 접속</b></div>
-        <div><span>송출 기준</span><b>{app.snapshot.mode === "tlin" ? "전체 탈리" : "M/E 1만"}</b></div>
+        <div><span>{app.snapshot.link.source ? "출처" : "ATEM"}</span><b class="tone-{atemLine.cls}">{atemLine.text}</b></div>
+        <div><span>{remoteMode(app.snapshot) ? "이 PC 탈리" : "탈리"}</span><b>{activeDevices(app.snapshot).length}대 접속</b></div>
+        {#if remoteMode(app.snapshot)}
+          <div><span>받는 PC</span><b>{app.snapshot.link.receivers.length}대{app.snapshot.link.departed.length > 0 ? ` (끊김 ${app.snapshot.link.departed.length})` : ""} · 탈리 {remoteTallySummary(app.snapshot).text}</b></div>
+        {/if}
+        <div><span>송출 기준</span><b data-mode-current>{currentMode(app.snapshot).text}{currentMode(app.snapshot).remote ? " (보내는 PC)" : ""}</b></div>
         {#if app.info?.sim_note}<div class="sim">시뮬레이터 모드</div>{/if}
       </div>
     </aside>
@@ -103,6 +118,7 @@
       {:else if app.screen === "tallies"}<TalliesView />
       {:else if app.screen === "mapping"}<MappingView />
       {:else if app.screen === "network"}<NetworkView />
+      {:else if app.screen === "link"}<LinkView />
       {:else if app.screen === "move"}<MoveView />
       {:else if app.screen === "help"}<HelpView />
       {:else}<SettingsView />{/if}
@@ -222,6 +238,10 @@
 
   .status .tone-bad {
     color: var(--red-text);
+  }
+
+  .status .tone-warn {
+    color: var(--yellow-text);
   }
 
   .status .sim {

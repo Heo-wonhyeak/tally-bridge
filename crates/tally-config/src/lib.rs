@@ -73,8 +73,8 @@ pub use error::FailureReason;
 pub use html::{parse_settings_page, FirmwareFamily, PageError, TallyPage, TallyStatus, WifiState};
 pub use http::{AcceptEvidence, HttpOptions, TallyHttp};
 pub use mover::{
-    CancelHandle, MoveSession, MoveStatus, Mover, MoverOptions, RevertError, RevertOptions,
-    SessionError, TallyMoveState,
+    CancelHandle, DestinationGuard, MoveSession, MoveStatus, Mover, MoverOptions, RevertError,
+    RevertOptions, SessionError, TallyMoveState,
 };
 pub use plan::{FieldChange, MovePlan, MoveTarget, PlanEntry, PlanKind, Readiness, TallyRead};
 pub use profile::{

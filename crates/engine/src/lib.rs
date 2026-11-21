@@ -22,6 +22,7 @@ pub mod config;
 pub mod defaults;
 mod discovery;
 mod engine;
+pub mod link;
 pub mod logging;
 pub mod mixer;
 pub mod model;
@@ -34,9 +35,10 @@ mod util;
 
 pub use addrwatch::MAX_WATCHED;
 pub use defaults::{
-    Timings, DEFAULT_MODE, DEFAULT_SIGNAL_POLL_SECS, MAX_TALLY_CLIENTS, TALLY_PORT, TALLY_SLOTS,
+    Timings, DEFAULT_MODE, DEFAULT_SIGNAL_POLL_SECS, LINK_MIN_PEER_PROTO, LINK_PORT,
+    LINK_PROTO_VERSION, MAX_LINK_PEERS, MAX_TALLY_CLIENTS, TALLY_PORT, TALLY_SLOTS,
 };
 pub use discovery::{SERVICE_BLACKMAGIC, SERVICE_SWITCHER};
-pub use engine::{Engine, EngineError, EngineHandle, EngineOptions};
+pub use engine::{Engine, EngineError, EngineHandle, EngineOptions, LinkTargetGuard};
 pub use model::*;
 pub use netwatch::list_ipv4;

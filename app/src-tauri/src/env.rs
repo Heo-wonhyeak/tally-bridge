@@ -7,6 +7,10 @@
 //! | `TALLYBRIDGE_SIM_PROBE_PORT` | 탈리 번호·신호 세기를 읽을 웹 포트(기본 80) |
 //! | `TALLYBRIDGE_SIM_IN_USE` | `주소=기기번호,…` 주소 확인에서 "다른 기기가 사용 중"으로 볼 주소(가짜) |
 //! | `TALLYBRIDGE_SIM_TALLY_PORT` | 탈리 서버 UDP 포트(기본 9910). 같은 PC에 다른 TallyBridge가 9910을 쓰고 있을 때 시험용 |
+//! | `TALLYBRIDGE_SIM_LINK_PORT` | 두 대 연결 포트(기본 9911). 같은 PC에 TallyBridge를 여러 개 띄워 시험할 때 |
+//! | `TALLYBRIDGE_SIM_REST_DELAY_MS` | 시뮬레이터에서 일괄 전송의 탈리마다 보내기 전에 기다릴 시간(ms). 화면 자동 확인이 '멈추기'를 실제로 눌러 볼 틈을 만든다. 다른 `TALLYBRIDGE_SIM_*`가 없으면 무시 |
+//! | `TALLYBRIDGE_SIM_FOREIGN_ADDRS` | `주소,…` 받기 무응답 안내에서 "이 PC 네트워크가 아님"으로 볼 이 PC 주소('다른 건물 랜 주소' 안내 확인용, 패킷은 이 PC 안에서만) |
+//! | `TALLYBRIDGE_PC_NAME` | 두 대 연결 상대 화면에 보일 이 PC 이름(기본은 컴퓨터 이름) |
 //!
 //! `TALLYBRIDGE_SIM_*`는 `tallysim fake-site`와 함께 쓰는 시험용이다. 하나라도 켜져 있으면
 //! **시뮬레이터 모드**다. 화면에 그렇게 보이고,
@@ -29,6 +33,14 @@ pub const ENV_SIM_PROBE_PORT: &str = "TALLYBRIDGE_SIM_PROBE_PORT";
 pub const ENV_SIM_IN_USE: &str = "TALLYBRIDGE_SIM_IN_USE";
 /// 탈리 서버 포트를 바꾸는 환경 변수(시뮬레이터 전용).
 pub const ENV_SIM_TALLY_PORT: &str = "TALLYBRIDGE_SIM_TALLY_PORT";
+/// 두 대 연결 포트를 바꾸는 환경 변수(시뮬레이터 전용).
+pub const ENV_SIM_LINK_PORT: &str = "TALLYBRIDGE_SIM_LINK_PORT";
+/// 받기 무응답 안내에서 다른 네트워크로 볼 이 PC 주소(시뮬레이터 전용).
+pub const ENV_SIM_FOREIGN_ADDRS: &str = "TALLYBRIDGE_SIM_FOREIGN_ADDRS";
+/// 시뮬레이터 일괄 전송 지연(ms).
+pub const ENV_SIM_REST_DELAY_MS: &str = "TALLYBRIDGE_SIM_REST_DELAY_MS";
+/// 두 대 연결 상대 화면에 보일 이 PC 이름.
+pub const ENV_PC_NAME: &str = "TALLYBRIDGE_PC_NAME";
 /// 화면 자동 확인·캡처를 켜는 환경 변수(`qa` 기능으로 빌드했을 때만 뜻이 있다).
 pub const ENV_QA_OUT: &str = "TALLYBRIDGE_QA_OUT";
 /// 화면 자동 확인에서 돌릴 흐름(`ui2` = 탈리 찾기·이 PC로 연결·도움말). 없으면 기본 흐름.
@@ -51,6 +63,14 @@ pub struct RuntimeEnv {
     pub sim_in_use: HashMap<Ipv4Addr, Option<String>>,
     /// 탈리 서버 포트(시뮬레이터). `None`이면 엔진 기본값(9910).
     pub sim_tally_port: Option<u16>,
+    /// 두 대 연결 포트(시뮬레이터). `None`이면 엔진 기본값(9911).
+    pub sim_link_port: Option<u16>,
+    /// 받기 무응답 안내에서 다른 네트워크로 볼 이 PC 주소(시뮬레이터).
+    pub sim_foreign_addrs: Vec<Ipv4Addr>,
+    /// 일괄 전송에서 탈리마다 보내기 전에 기다릴 시간(시뮬레이터에서만 쓴다, [`RuntimeEnv::rest_delay`]).
+    pub sim_rest_delay: Option<std::time::Duration>,
+    /// 이 PC 이름(두 대 연결 상대 화면에 보인다). `None`이면 컴퓨터 이름.
+    pub pc_name: Option<String>,
     /// 화면 자동 확인·캡처를 저장할 폴더.
     pub qa_out: Option<PathBuf>,
     /// 화면 자동 확인에서 돌릴 흐름 이름.
@@ -119,6 +139,45 @@ impl RuntimeEnv {
             },
             _ => None,
         };
+        let port_var = |name: &str, warnings: &mut Vec<String>| match std::env::var(name) {
+            Ok(text) if !text.trim().is_empty() => match text.trim().parse::<u16>() {
+                Ok(port) if port != 0 => Some(port),
+                _ => {
+                    warnings.push(format!(
+                        "{name} 값을 무시했습니다: 1~65535의 숫자가 아닙니다."
+                    ));
+                    None
+                }
+            },
+            _ => None,
+        };
+        let sim_link_port = port_var(ENV_SIM_LINK_PORT, &mut warnings);
+        let sim_foreign_addrs = match std::env::var(ENV_SIM_FOREIGN_ADDRS) {
+            Ok(text) if !text.trim().is_empty() => {
+                let parsed: Result<Vec<Ipv4Addr>, _> = text
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::parse::<Ipv4Addr>)
+                    .collect();
+                parsed.unwrap_or_else(|_| {
+                    warnings.push(format!(
+                        "{ENV_SIM_FOREIGN_ADDRS} 값을 무시했습니다: IPv4 주소 목록이 아닙니다."
+                    ));
+                    Vec::new()
+                })
+            }
+            _ => Vec::new(),
+        };
+        let sim_rest_delay = std::env::var(ENV_SIM_REST_DELAY_MS)
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0 && *ms <= 60_000)
+            .map(std::time::Duration::from_millis);
+        let pc_name = std::env::var(ENV_PC_NAME)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         let qa_out = std::env::var_os(ENV_QA_OUT)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
@@ -133,10 +192,19 @@ impl RuntimeEnv {
             sim_probe_port,
             sim_in_use,
             sim_tally_port,
+            sim_link_port,
+            sim_foreign_addrs,
+            sim_rest_delay,
+            pc_name,
             qa_out,
             qa_flow,
             warnings,
         }
+    }
+
+    /// 일괄 전송의 탈리마다 보내기 전 지연. 시뮬레이터 모드일 때만(실제 운용에는 지연이 없다).
+    pub fn rest_delay(&self) -> Option<std::time::Duration> {
+        self.sim_rest_delay.filter(|_| self.simulated())
     }
 
     /// 시뮬레이터 모드인지.
@@ -145,6 +213,8 @@ impl RuntimeEnv {
             || self.sim_probe_port.is_some()
             || !self.sim_in_use.is_empty()
             || self.sim_tally_port.is_some()
+            || self.sim_link_port.is_some()
+            || !self.sim_foreign_addrs.is_empty()
     }
 
     /// 시뮬레이터 모드에서 이 주소로 탈리 설정 요청을 보내도 되는지(가짜 탈리로 돌려 둔 주소만).
@@ -171,6 +241,10 @@ impl RuntimeEnv {
         if let Some(port) = self.sim_tally_port {
             parts.push(format!("탈리 접속을 UDP {port}번 포트에서 받습니다"));
         }
+        if let Some(port) = self.sim_link_port {
+            parts.push(format!("두 대 연결을 UDP {port}번 포트에서 받습니다"));
+        }
+        parts.push("다른 TallyBridge에서 받기는 이 PC 주소로만 합니다".to_string());
         parts.push("주소 확인은 실제 핑 대신 가짜 답을 씁니다".to_string());
         Some(parts.join(", "))
     }

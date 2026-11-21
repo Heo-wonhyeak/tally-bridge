@@ -8,7 +8,7 @@
 //! - `TlIn`은 개수 40 이하일 때만 받아들인다.
 //! - 일정 시간(펌웨어 5초) 아무 패킷도 못 받으면 새 포트로 다시 접속한다.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -74,6 +74,8 @@ pub struct TallyView {
     pub tlin_packets: u64,
     /// 보낸 재전송 요청 수.
     pub retransmit_requests: u64,
+    /// 받은 명령 이름(중계 서버가 보낸 것 전부). 탈리에는 `TlIn`만 가야 한다.
+    pub commands: BTreeSet<String>,
 }
 
 /// `TlIn` 내용이 바뀐 순간의 기록(지연 측정용).
@@ -272,6 +274,12 @@ async fn run(
                     }
                     if n > atem_proto::HEADER_LEN {
                         for cmd in atem_proto::commands(&datagram[atem_proto::HEADER_LEN..]) {
+                            {
+                                let mut v = lock(&view);
+                                if v.commands.len() < 32 {
+                                    v.commands.insert(String::from_utf8_lossy(&cmd.name).into_owned());
+                                }
+                            }
                             if &cmd.name != b"TlIn" {
                                 continue;
                             }

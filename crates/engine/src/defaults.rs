@@ -20,6 +20,25 @@ pub const MAX_TALLY_CLIENTS: usize = 40;
 /// 탈리 서버 포트.
 pub const TALLY_PORT: u16 = atem_proto::ATEM_PORT;
 
+/// TallyBridge 두 대 연동 포트(보내는 쪽이 받는다, UDP). 탈리용 9910과 따로 둔다.
+///
+/// 받는 쪽이 이 포트로만 연동 패킷을 보내므로, 받는 쪽에 실제 ATEM 주소를 잘못 넣어도
+/// ATEM의 제어 포트(9910)에는 새 명령이 가지 않는다(`docs/engine-notes.md` 3.11).
+pub const LINK_PORT: u16 = 9911;
+
+/// 연동 프로토콜 버전. 패킷 모양이나 뜻이 바뀌면 올린다. 두 대 연동은 아직 배포된 적이 없어 옛 형식과의 호환은
+/// 두지 않는다(지금 형식 하나). 3: 모든 `TB` 패킷 맨 앞의 접속 봉투(`TBcn`), PC 이름 40글자 온전히, 끊음·거절의
+/// 버전 앞부분 고정.
+pub const LINK_PROTO_VERSION: u16 = 3;
+
+/// `TBid`에 싣는 '받아 주는 하한'(표시용). 판정은 상대 프로토콜 번호가 [`LINK_PROTO_VERSION`]과 정확히 같은지만
+/// 본다(`link::compatible`). 버전이 다르면 양쪽 모두 버전 안내로 거절한다(버전은 `TBid`·`TBby`·`TBrj` 본문의 고정
+/// 위치에 있어 다른 형식의 상대도 읽는다). 같은 프로토콜 안에서 앱 버전만 다르면 연결하고 경고만 한다.
+pub const LINK_MIN_PEER_PROTO: u16 = LINK_PROTO_VERSION;
+
+/// 보내는 쪽 한 대에 붙을 수 있는 받는 PC 수.
+pub const MAX_LINK_PEERS: usize = 8;
+
 /// 탈리 펌웨어 웹 설정 페이지 포트(탈리 번호 추정에 쓴다).
 pub const TALLY_WEB_PORT: u16 = 80;
 
@@ -75,6 +94,23 @@ pub struct Timings {
     pub netwatch_interval: Duration,
     /// 검색 후보가 하나로 유지돼야 자동 연결하는 시간.
     pub discovery_settle: Duration,
+    /// 연동: 상대에게서 이 시간 동안 아무것도 못 받으면 끊긴 것으로 본다(받는 쪽은 탈리를 모두
+    /// 끄고 다시 붙는다, 보내는 쪽은 그 받는 PC를 목록에서 뺀다).
+    pub link_timeout: Duration,
+    /// 연동: 받는 쪽이 확인하지 않은 상태 패킷을 다시 보내는 간격.
+    pub link_resend: Duration,
+    /// 연동: 변경이 없어도 전체 상태를 다시 보내는 주기(받는 쪽의 살아 있음 확인을 겸한다).
+    pub link_refresh: Duration,
+    /// 연동: Hello 수락·식별 패킷을 다시 보내는 간격.
+    pub link_handshake_resend: Duration,
+    /// 연동: 받는 쪽이 Hello를 다시 보내는 간격.
+    pub link_hello_retry: Duration,
+    /// 연동: 이 시간 동안 Hello에 답이 없으면 "응답 없음"으로 알리고 원인을 살핀다.
+    pub link_no_answer: Duration,
+    /// 연동: 거절당한 뒤 다시 시도하기까지 기다리는 시간.
+    pub link_refused_retry: Duration,
+    /// 연동: 받는 쪽이 자기 탈리 접속 정보를 보내는 주기.
+    pub link_report: Duration,
 }
 
 impl Default for Timings {
@@ -93,6 +129,14 @@ impl Default for Timings {
             bind_retry: Duration::from_millis(2000),
             netwatch_interval: Duration::from_millis(2000),
             discovery_settle: Duration::from_millis(1500),
+            link_timeout: Duration::from_millis(5000),
+            link_resend: Duration::from_millis(100),
+            link_refresh: Duration::from_millis(1000),
+            link_handshake_resend: Duration::from_millis(250),
+            link_hello_retry: Duration::from_millis(500),
+            link_no_answer: Duration::from_millis(3000),
+            link_refused_retry: Duration::from_millis(5000),
+            link_report: Duration::from_millis(1000),
         }
     }
 }

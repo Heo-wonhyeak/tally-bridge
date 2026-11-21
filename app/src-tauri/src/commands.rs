@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use serde::Serialize;
-use tallybridge_engine::{Mode, Snapshot};
+use tallybridge_engine::Snapshot;
 use tallybridge_tally_config::{
     BackupSummary, MoveTarget, PlanKind, RecoverySession, RevertOptions, WifiAuth, SETUP_AP_ADDRESS,
 };
@@ -118,60 +118,52 @@ pub fn get_ui(core: Shared<'_>) -> Reply<UiView> {
 
 // ───────────────────────── ATEM·엔진 ─────────────────────────
 
+/// 화면이 보낸 엔진 상태 변경 명령(ATEM 연결·받기·끊기·보내기·받는 PC 끊기·송출 기준·매핑·받을 네트워크·신호
+/// 세기 주기). 확인창을 거친 명령은 확인창이 가리킨 대상을 함께 싣고, 엔진이 명령 잠금 안에서 그 대상이 그대로일
+/// 때만 실행한다(바뀌었으면 거절하고 화면이 다시 확인받는다).
 #[tauri::command]
-pub fn connect_atem(core: Shared<'_>, address: String) -> Reply<()> {
-    core.handle.connect(&address).map(|_| ()).map_err(text)
-}
-
-#[tauri::command]
-pub fn disconnect_atem(core: Shared<'_>) -> Reply<()> {
-    core.handle.disconnect();
-    Ok(())
-}
-
-#[tauri::command]
-pub fn set_mode(core: Shared<'_>, mode: Mode) -> Reply<()> {
-    core.handle.set_mode(mode);
-    Ok(())
-}
-
-#[tauri::command]
-pub fn set_mapping_entry(core: Shared<'_>, slot: u8, input: u16) -> Reply<()> {
-    core.handle.set_mapping_entry(slot, input).map_err(text)
-}
-
-#[tauri::command]
-pub fn reset_mapping(core: Shared<'_>) -> Reply<()> {
-    core.handle.reset_mapping().map_err(text)
-}
-
-#[tauri::command]
-pub fn set_bind_interface(core: Shared<'_>, ip: String) -> Reply<()> {
-    let ip = parse_ip("받을 네트워크 주소", &ip)?;
-    core.handle.set_bind_interface(ip);
-    Ok(())
-}
-
-#[tauri::command]
-pub fn set_signal_poll(core: Shared<'_>, seconds: u32) -> Reply<u32> {
-    Ok(core.handle.set_signal_poll(seconds))
+pub fn apply_control(
+    core: Shared<'_>,
+    control: tallybridge_engine::Control,
+) -> Reply<tallybridge_engine::ControlOutcome> {
+    core.handle.apply(control).map_err(text)
 }
 
 // ───────────────────────── 화면 설정 ─────────────────────────
 
-fn change_device(core: &Core, change: DeviceChange) -> Reply<UiView> {
+/// 장비별 화면 설정(있어야 하는 탈리·카메라 이름·카드 거르기)은 장비 키별로 저장된다. 화면이 본 장비 키(`device`)가
+/// 지금 장비 키와 같을 때만(엔진 명령 잠금 안에서 확인) 그 장비의 설정을 바꾼다.
+fn device_change(core: &Core, device: &str, change: DeviceChange) -> Reply<UiView> {
     let snapshot = core.handle.snapshot();
-    let (Some(key), Some(product)) = (
-        snapshot.mapping.profile_key.as_deref(),
-        snapshot.atem.product_name.as_deref(),
-    ) else {
+    if snapshot.link.source.is_some() && matches!(change, DeviceChange::Alias { .. }) {
+        return Err(
+            "다른 TallyBridge에서 받는 중이라 카메라 이름은 보내는 PC(ATEM이 연결된 PC)에서 바꿉니다."
+                .into(),
+        );
+    }
+    let (key, product) = crate::core::device_of(&snapshot);
+    let (Some(key), Some(product)) = (key, product) else {
         return Err(
             "연결된 ATEM이 없어 어느 장비의 설정인지 알 수 없습니다. ATEM에 연결한 뒤 바꾸세요."
                 .into(),
         );
     };
-    core.ui.change_device(key, product, change)?;
-    Ok(core.ui_view(&snapshot))
+    if key != device {
+        return Err(text(tallybridge_engine::EngineError::StaleConfirm));
+    }
+    core.handle
+        .with_device(device, || core.ui.change_device(&key, &product, change))
+        .map_err(text)??;
+    let view = core.ui_view(&core.handle.snapshot());
+    // 받는 PC에 보낼 카메라 이름도 바로 바꾼다.
+    core.handle
+        .set_link_labels(view.device_key.as_deref(), &link_labels(&view));
+    Ok(view)
+}
+
+/// 받는 PC에 함께 보낼 카메라 이름(지금 장비의 별칭).
+pub fn link_labels(view: &UiView) -> BTreeMap<u8, String> {
+    view.device.ui.aliases.clone()
 }
 
 #[tauri::command]
@@ -181,18 +173,18 @@ pub fn set_theme(core: Shared<'_>, theme: Theme) -> Reply<UiView> {
 }
 
 #[tauri::command]
-pub fn set_expected(core: Shared<'_>, numbers: Vec<u8>) -> Reply<UiView> {
-    change_device(&core, DeviceChange::Expected(numbers))
+pub fn set_expected(core: Shared<'_>, numbers: Vec<u8>, device: String) -> Reply<UiView> {
+    device_change(&core, &device, DeviceChange::Expected(numbers))
 }
 
 #[tauri::command]
-pub fn set_alias(core: Shared<'_>, slot: u8, name: String) -> Reply<UiView> {
-    change_device(&core, DeviceChange::Alias { slot, name })
+pub fn set_alias(core: Shared<'_>, slot: u8, name: String, device: String) -> Reply<UiView> {
+    device_change(&core, &device, DeviceChange::Alias { slot, name })
 }
 
 #[tauri::command]
-pub fn set_card_filter(core: Shared<'_>, filter: CardFilter) -> Reply<UiView> {
-    change_device(&core, DeviceChange::Filter(filter))
+pub fn set_card_filter(core: Shared<'_>, filter: CardFilter, device: String) -> Reply<UiView> {
+    device_change(&core, &device, DeviceChange::Filter(filter))
 }
 
 // ───────────────────────── PC 기능 ─────────────────────────
@@ -387,6 +379,8 @@ pub async fn start_move(
     let id = site_id.clone();
     let snapshot = blocking(move || sites.snapshot(&id)).await?;
     let profile = snapshot.profile;
+    // 미리보기에서도 보내기 직전과 같은 공통 검사를 한다(이 PC가 그 장소의 중계 PC면 9910이 열려 있고 그 주소로 받는지).
+    finder::check_destination(&core.handle.snapshot(), profile.relay_ip)?;
     tracing::info!(site = %profile.name, revision = snapshot.revision, "장소 이동: 프로필 스냅샷");
     let reservation = reservation.with_site_revision(snapshot.revision);
     let plan = core.mover.prepare_move(&profile, &targets).await;
@@ -401,6 +395,32 @@ pub async fn start_move(
     Ok(job.view())
 }
 
+/// 세션으로 탈리 한 대를 보내는 **유일한** 곳. 보내기 직전마다 그 항목의 새 중계 PC 주소를 공통 검사
+/// ([`finder::check_destination`])로 다시 확인한다(미리보기 뒤 바인딩·주소·탈리 서버 상태가 바뀌었을 수 있다).
+/// 이 PC로 연결·장소 이동·되돌리기의 시험·일괄(장치마다)·개별 다시 보내기가 모두 여기를 거친다.
+async fn guarded_send(
+    handle: &tallybridge_engine::EngineHandle,
+    session: &tallybridge_tally_config::MoveSession,
+    trial: bool,
+    index: usize,
+) -> Reply<tallybridge_tally_config::TallyMoveState> {
+    let plan = session.plan();
+    let destination = plan
+        .entries()
+        .get(index)
+        .and_then(|entry| entry.new_settings())
+        .map(|settings| settings.relay_ip);
+    if let Some(relay) = destination {
+        finder::check_destination_for(plan.kind(), &handle.snapshot(), relay)?;
+    }
+    // 결과 상태를 버리지 않고 돌려준다(보내기 직전 고리의 실제 거부는 Ok 안의 Failed{DestinationRejected}다).
+    if trial {
+        session.send_trial(index).await.map_err(text)
+    } else {
+        session.send_one(index).await.map_err(text)
+    }
+}
+
 #[tauri::command]
 pub async fn send_trial(core: Shared<'_>, index: usize) -> Reply<JobView> {
     let job = core.jobs.require()?;
@@ -412,7 +432,7 @@ pub async fn send_trial(core: Shared<'_>, index: usize) -> Reply<JobView> {
         let watch = ArrivalWatch::begin(&core.handle.snapshot());
         job.with_arrival(|slot| *slot = Some(watch));
     }
-    session.send_trial(index).await.map_err(text)?;
+    guarded_send(&core.handle, &session, true, index).await?;
     Ok(job.view())
 }
 
@@ -429,20 +449,47 @@ pub fn confirm_trial(core: Shared<'_>) -> Reply<JobView> {
     Ok(job.view())
 }
 
+/// 시험이 확인된 뒤 대기 중인 나머지 탈리를 순서대로 보낸다. 한 대씩 [`guarded_send`]로 보내 장치마다 보내기
+/// 직전에 공통 검사를 거친다(검사가 실패하면 거기서 멈추고 남은 탈리는 대기로 둔다). 한 대의 전송이 실패해도
+/// 다음 탈리로 넘어가고 실패한 탈리는 자동으로 다시 보내지 않는다(세션의 일괄 전송과 같은 규칙).
 #[tauri::command]
-pub async fn send_rest(core: Shared<'_>) -> Reply<JobView> {
+pub async fn send_rest(core: Shared<'_>, run: u64) -> Reply<JobView> {
     let job = core.jobs.require()?;
     let _busy = job.begin()?;
     let session = job.session()?.clone();
-    session.send_rest().await.map_err(text)?;
+    if !session.trial_confirmed() {
+        return Err(text(
+            tallybridge_tally_config::SessionError::TrialNotConfirmed,
+        ));
+    }
+    // 멈춤은 화면이 만든 실행 번호(`run`)로 묶는다. 이 실행이 시작되기 전에 온 그 번호의 멈춤도 지키고, 끝난
+    // 실행의 늦은 멈춤은 다음 실행(다른 번호)을 멈추지 않는다. 기록·확인·소비는 Job의 한 잠금 안에서 한다.
+    job.begin_rest(run);
+    let count = session.plan().entries().len();
+    let outcome = crate::jobs::run_rest(
+        count,
+        |index| {
+            session
+                .states()
+                .get(index)
+                .is_some_and(|entry| entry.status == tallybridge_tally_config::MoveStatus::Pending)
+        },
+        || job.stop_pending(run),
+        core.env.rest_delay(),
+        |index| guarded_send(&core.handle, &session, false, index),
+    )
+    .await;
+    job.finish_rest(run);
+    outcome?;
     Ok(job.view())
 }
 
 /// 일괄 이동을 멈춘다(보내는 중인 탈리는 끝까지 처리하고 다음 탈리부터 멈춘다).
 #[tauri::command]
-pub fn stop_rest(core: Shared<'_>) -> Reply<()> {
+pub fn stop_rest(core: Shared<'_>, run: u64) -> Reply<()> {
     let job = core.jobs.require()?;
-    job.session()?.cancel_handle().cancel();
+    // 일괄 전송은 앱이 한 대씩 보내므로 그 실행 번호에 멈춤을 남긴다(멈춤 표시는 이것 하나다).
+    job.request_stop(run);
     Ok(())
 }
 
@@ -451,7 +498,7 @@ pub async fn send_one(core: Shared<'_>, index: usize) -> Reply<JobView> {
     let job = core.jobs.require()?;
     let _busy = job.begin()?;
     let session = job.session()?.clone();
-    session.send_one(index).await.map_err(text)?;
+    guarded_send(&core.handle, &session, false, index).await?;
     Ok(job.view())
 }
 
@@ -603,9 +650,25 @@ pub async fn recovery_send(core: Shared<'_>) -> Reply<JobView> {
     let plan = recovery
         .take_preview()
         .ok_or_else(|| "먼저 '탈리 설정 읽기'로 지금 켜 둔 탈리를 읽으세요.".to_string())?;
-    let state = recovery.session.send(plan).await.map_err(text)?;
+    let state = guarded_recovery_send(&core.handle, &recovery.session, plan).await?;
     recovery.set_result(&state);
     Ok(job.view())
+}
+
+/// 복구 모드로 탈리 한 대에 설정을 보내는 **유일한** 곳. 보내기 직전에 계획의 새 중계 PC 주소를 장소 이동과 같은
+/// 공통 규칙([`finder::check_destination_for`])으로 확인한다(Tailscale·자동 할당·루프백이면 보내지 않는다).
+async fn guarded_recovery_send(
+    handle: &tallybridge_engine::EngineHandle,
+    session: &tallybridge_tally_config::RecoverySession,
+    plan: tallybridge_tally_config::MovePlan,
+) -> Reply<tallybridge_tally_config::TallyMoveState> {
+    let snapshot = handle.snapshot();
+    for entry in plan.entries() {
+        if let Some(settings) = entry.new_settings() {
+            finder::check_destination_for(plan.kind(), &snapshot, settings.relay_ip)?;
+        }
+    }
+    session.send(plan).await.map_err(text)
 }
 
 #[tauri::command]
@@ -762,7 +825,7 @@ pub async fn start_relink(
         return Err("이 PC로 연결할 탈리를 하나 이상 고르세요.".into());
     }
     let snapshot = core.handle.snapshot();
-    let relay = finder::check_relay(&snapshot.network.addrs, &relay_ip)?;
+    let relay = finder::check_relay(&snapshot, &relay_ip)?;
     let found = core
         .scan
         .lock()
@@ -932,4 +995,132 @@ pub fn show_window(app: AppHandle) -> Reply<()> {
         let _ = window.set_focus();
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    /// 대상 확인이 필요 없는 화면 명령과 그 이유. 여기 없는 명령은 엔진 상태 변경(`apply_control`, 확인창이 가리킨
+    /// 대상을 함께 실음)이거나 장비별 화면 설정(`device`를 받음)이어야 한다.
+    const EXCEPTIONS: &[(&str, &str)] = &[
+        ("get_initial", "읽기"),
+        ("get_snapshot", "읽기"),
+        ("get_ui", "읽기"),
+        ("set_theme", "이 PC 화면 밝기(엔진·장비 상태와 무관)"),
+        ("copy_text", "클립보드"),
+        ("open_log_folder", "폴더 열기"),
+        ("set_autostart", "이 PC 자동 시작(OS 설정)"),
+        ("list_sites", "읽기"),
+        (
+            "save_site",
+            "장소 프로필(개정 번호로 저장, 작업 중에는 막힘)",
+        ),
+        ("delete_site", "장소 프로필(id로 지정, 작업 중에는 막힘)"),
+        ("export_site", "파일로 내보내기(읽기)"),
+        ("import_site", "파일에서 가져오기(새 프로필)"),
+        ("check_site_addresses", "주소 점검(읽기, 탈리에 쓰지 않음)"),
+        ("get_job", "읽기"),
+        (
+            "start_move",
+            "작업 시작: 미리보기·확인 단계를 거치고 탈리마다 보내기 직전 목적지 검사",
+        ),
+        (
+            "start_revert",
+            "작업 시작: 미리보기·확인 단계를 거치고 탈리마다 보내기 직전 목적지 검사",
+        ),
+        (
+            "start_recovery",
+            "작업 시작: 미리보기·확인 단계를 거치고 보내기 직전 목적지 검사",
+        ),
+        (
+            "start_relink",
+            "작업 시작: 미리보기·확인 단계를 거치고 탈리마다 보내기 직전 목적지 검사",
+        ),
+        (
+            "send_trial",
+            "열린 작업의 계획(작업 슬롯·busy) + 보내기 직전 목적지 검사",
+        ),
+        ("confirm_trial", "열린 작업의 단계"),
+        (
+            "send_rest",
+            "열린 작업의 계획 + 실행 번호 + 보내기 직전 목적지 검사",
+        ),
+        ("stop_rest", "실행 번호로 지정"),
+        ("send_one", "열린 작업의 계획 + 보내기 직전 목적지 검사"),
+        ("close_job", "작업 슬롯"),
+        ("list_backups", "읽기"),
+        ("revert_targets", "읽기"),
+        ("recovery_read", "열린 복구 작업(읽기)"),
+        (
+            "recovery_send",
+            "열린 복구 작업의 미리보기 + 보내기 직전 목적지 검사",
+        ),
+        ("recovery_forget", "열린 복구 작업의 화면 기록"),
+        ("get_scan", "읽기"),
+        ("scan_tallies", "탈리 찾기(읽기만)"),
+        ("scan_address", "주소 확인(읽기만)"),
+        ("check_arrival", "열린 작업의 도착 확인(읽기)"),
+        ("dismiss_onboarding", "첫 실행 안내 닫기(화면 설정)"),
+        ("qa_enabled", "개발용"),
+        ("qa_flow", "개발용"),
+        ("qa_save", "개발용"),
+        ("qa_log", "개발용"),
+        ("show_window", "창 표시"),
+    ];
+
+    /// 장비별 화면 설정 명령(화면이 본 장비 키 `device`가 지금 장비일 때만 바꾼다).
+    const DEVICE_COMMANDS: &[&str] = &["set_expected", "set_alias", "set_card_filter"];
+
+    #[test]
+    fn r19_every_state_changing_command_is_checked_against_its_target() {
+        // 이 파일의 화면 명령(#[tauri::command])을 기계적으로 모아 분류한다.
+        let whole = include_str!("commands.rs");
+        let source = &whole[..whole.find("#[cfg(test)]").unwrap()];
+        let mut names = Vec::new();
+        for chunk in source.split("#[tauri::command]").skip(1) {
+            let head = chunk.trim_start();
+            let name_start = head.find("fn ").unwrap() + 3;
+            let name: String = head[name_start..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let signature = &head[..head.find('{').unwrap()];
+            if name == "apply_control" {
+                // 엔진 상태 변경은 이 하나로(확인창 대상은 Control 안에 실린다).
+                assert!(signature.contains("tallybridge_engine::Control"));
+            } else if DEVICE_COMMANDS.contains(&name.as_str()) {
+                assert!(
+                    signature.contains("device: String"),
+                    "{name}: 화면이 본 장비 키를 받지 않는다"
+                );
+            } else {
+                assert!(
+                    EXCEPTIONS.iter().any(|(exception, _)| *exception == name),
+                    "{name}: 분류되지 않은 화면 명령. 엔진 상태 변경이면 apply_control로, 예외면 이유와 함께 EXCEPTIONS에"
+                );
+            }
+            names.push(name);
+        }
+        // 엔진 상태를 바꾸던 개별 명령이 남아 있지 않다(모두 apply_control로).
+        for old in [
+            "connect_atem",
+            "connect_link",
+            "disconnect_atem",
+            "set_link_send",
+            "kick_link_receiver",
+            "set_mode",
+            "set_mapping_entry",
+            "reset_mapping",
+            "set_bind_interface",
+            "set_signal_poll",
+        ] {
+            assert!(!names.iter().any(|name| name == old), "{old}가 남아 있다");
+        }
+        for (exception, _) in EXCEPTIONS {
+            assert!(
+                names.iter().any(|name| name == exception),
+                "없는 명령: {exception}"
+            );
+        }
+    }
 }

@@ -2,18 +2,22 @@
 <script lang="ts">
   import { app } from "../lib/state.svelte";
 
-  let working = $state(false);
+  // 승인하면 확인창을 바로 닫는다. 긴 작업(일괄 전송 등)은 뒤의 진행 화면에서 계속되고, 그 화면의 '멈추기' 같은
+  // 조작을 바로 누를 수 있다(확인창이 작업이 끝날 때까지 화면을 덮지 않는다). 작업마다 시작 전에 진행 중 표시(busy)를
+  // 켜므로 같은 버튼을 다시 누를 수 없고, 서버도 한 번에 한 작업만 받는다.
+  function cancel() {
+    const request = app.confirm;
+    app.confirm = null;
+    request?.cancel?.();
+  }
 
-  async function confirm() {
+  function confirm() {
     const request = app.confirm;
     if (!request) return;
-    working = true;
-    try {
-      await request.run();
-    } finally {
-      working = false;
-      app.confirm = null;
-    }
+    app.confirm = null;
+    void Promise.resolve()
+      .then(() => request.run())
+      .catch((error: unknown) => app.showToast(String(error)));
   }
 </script>
 
@@ -25,10 +29,8 @@
         <p>{line}</p>
       {/each}
       <div class="actions">
-        <button class="btn" disabled={working} onclick={() => (app.confirm = null)}>취소</button>
-        <button class="btn {app.confirm.danger ? 'danger' : 'primary'}" disabled={working} onclick={confirm}>
-          {working ? "처리 중…" : app.confirm.confirm}
-        </button>
+        <button class="btn" onclick={cancel}>취소</button>
+        <button class="btn {app.confirm.danger ? 'danger' : 'primary'}" onclick={confirm}>{app.confirm.confirm}</button>
       </div>
     </div>
   </div>

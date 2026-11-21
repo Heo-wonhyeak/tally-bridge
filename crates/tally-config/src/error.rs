@@ -85,6 +85,13 @@ pub enum FailureReason {
     /// 설정을 읽은 지 오래돼 전송하지 않았다.
     #[error("설정을 읽은 지 오래돼 전송하지 않았습니다. 미리보기를 다시 만드세요.")]
     SnapshotStale,
+    /// 보내기 직전(그 탈리의 잠금을 얻은 뒤) 목적지 확인([`crate::DestinationGuard`])이 새 중계 PC 주소를
+    /// 거부했다. 요청을 보내지 않았다.
+    #[error("{detail}")]
+    DestinationRejected {
+        /// 사용자에게 보여 줄 설명.
+        detail: String,
+    },
 }
 
 impl From<PageError> for FailureReason {

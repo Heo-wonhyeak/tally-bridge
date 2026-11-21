@@ -1,14 +1,17 @@
 <!-- 네트워크: 탈리가 이 PC를 찾아오는 주소, 접속을 받는 상태, 권한 안내. -->
 <script lang="ts">
   import { api } from "../lib/api";
-  import { relayAddress } from "../lib/domain";
+  import { showRadio } from "../lib/controls";
+  import { tallyLanAddress } from "../lib/domain";
   import { app } from "../lib/state.svelte";
   import { addrSignature } from "../lib/warnings";
   import Banner from "../components/Banner.svelte";
   import WarnStrip from "../components/WarnStrip.svelte";
 
   const snap = $derived(app.snapshot!);
-  const relay = $derived(relayAddress(snap));
+  // 'PC 두 대 연결' 화면과 같은 판정(Tailscale·자동 할당·지금 없는 주소는 탈리에 넣을 값이 아니다).
+  const lan = $derived(tallyLanAddress(snap));
+  const relay = $derived(lan.ip);
   const socket = $derived(snap.server.socket);
   const addrs = $derived(snap.network.addrs.filter((addr) => !addr.link_local));
   const ipChanged = $derived(snap.network.changed_since_start && app.ackedAddrs !== addrSignature(snap));
@@ -20,15 +23,23 @@
   }
 
   function chooseBind(ip: string) {
-    if (ip === snap.server.bind_ip) return;
+    // 화면 사본(초당 몇 번 갱신)으로 '같은 값'이라 버리지 않는다: 직전에 고른 다른 값이 아직 반영되지 않았을 수 있다.
+    // 라디오는 실제로 바뀔 때만 부르고, 엔진은 같은 값이면 아무것도 바꾸지 않는다.
+    // 확인창을 연 때의 받을 네트워크(그 사이 바뀌었으면 엔진이 거부). 취소·실패하면 표시를 실제 값으로 되돌린다.
+    const actual = () => app.snapshot?.server.requested_bind_ip ?? app.snapshot?.server.bind_ip ?? "0.0.0.0";
+    const from = actual();
     app.confirm = {
+      cancel: () => showRadio("bind", actual()),
       title: "탈리 접속을 받을 네트워크를 바꿀까요?",
       lines: [
         ip === "0.0.0.0" ? "모든 네트워크에서 탈리 접속을 받습니다." : `${ip} 으로 오는 탈리 접속만 받습니다.`,
         "바꾸는 순간 탈리가 잠깐 끊겼다가 5초 안에 스스로 다시 붙습니다. 방송 중에는 바꾸지 마세요.",
       ],
       confirm: "받을 네트워크 바꾸기",
-      run: () => app.run(() => api.setBind(ip)),
+      run: async () => {
+        const ok = await app.run(() => api.setBind(ip, from));
+        if (ok === undefined) showRadio("bind", actual());
+      },
     };
   }
 
@@ -85,6 +96,7 @@
     <div class="bigvalue" data-relay>{relay ?? "주소 없음"}</div>
     {#if relay}<button class="btn primary big" onclick={() => copy(relay)}>주소 복사</button>{/if}
   </div>
+  {#if lan.problem}<p class="sub" style="margin:8px 0 0" data-relay-problem><span class="state bad">확인 필요</span> {lan.problem}</p>{/if}
   <p class="sub small" style="margin:8px 0 0">
     탈리는 진짜 ATEM이 아니라 이 PC에 접속합니다. 그래서 탈리에는 이 PC의 주소를 넣습니다. 이 주소가 바뀌면 탈리가 접속하지 못하므로 PC의 주소를 고정해 두세요.
     <button class="link" onclick={() => (app.modal = "staticip")}>고정 IP 안내 보기</button>
@@ -132,12 +144,12 @@
 <h2>탈리 접속을 받을 네트워크</h2>
 <div>
   <label class="choice" class:on={snap.server.bind_ip === "0.0.0.0"}>
-    <input type="radio" name="bind" checked={snap.server.bind_ip === "0.0.0.0"} onchange={() => chooseBind("0.0.0.0")} />
+    <input type="radio" name="bind" value="0.0.0.0" checked={snap.server.bind_ip === "0.0.0.0"} onchange={() => chooseBind("0.0.0.0")} />
     <span><b>모든 네트워크 (권장)</b><span class="sub small">유선과 와이파이 어디로 오든 받습니다.</span></span>
   </label>
   {#each addrs as addr (addr.name + addr.ip)}
     <label class="choice" class:on={snap.server.bind_ip === addr.ip}>
-      <input type="radio" name="bind" checked={snap.server.bind_ip === addr.ip} onchange={() => chooseBind(addr.ip)} />
+      <input type="radio" name="bind" value={addr.ip} checked={snap.server.bind_ip === addr.ip} onchange={() => chooseBind(addr.ip)} />
       <span><b>{addr.name} — {addr.ip}</b><span class="sub small">이 주소로 오는 접속만 받습니다.</span></span>
     </label>
   {/each}
@@ -152,6 +164,7 @@
       <li>처음 실행할 때 "TallyBridge가 로컬 네트워크의 기기를 찾으려고 합니다"가 나오면 <b>허용</b>을 누릅니다.</li>
       <li>거부했다면 시스템 설정 → 개인정보 보호 및 보안 → 로컬 네트워크에서 TallyBridge를 켭니다.</li>
       <li>꺼져 있으면 ATEM 자동 검색이 되지 않고 탈리 접속도 막힐 수 있습니다.</li>
+      <li>맥 방화벽(시스템 설정 → 네트워크 → 방화벽)을 켜 두었다면 '옵션'에서 TallyBridge를 '들어오는 연결 허용'으로 둡니다(탈리 UDP 9910, PC 두 대 연결 UDP 9911).</li>
     </ol>
   </details>
   <details open={app.info?.platform === "windows"}>
@@ -160,6 +173,7 @@
       <li>처음 실행할 때 "Windows Defender 방화벽에서 일부 기능을 차단했습니다"가 나오면 <b>개인 네트워크</b>에 체크하고 <b>액세스 허용</b>을 누릅니다.</li>
       <li>놓쳤다면 Windows 보안 → 방화벽 및 네트워크 보호 → 방화벽에서 앱 허용에서 TallyBridge를 허용합니다.</li>
       <li>허용하지 않으면 탈리가 이 PC에 접속하지 못합니다(UDP 9910).</li>
+      <li>PC 두 대 연결에서 보내는 PC(ATEM 쪽)는 UDP 9911도 받습니다. Tailscale 연결이 '공용 네트워크'로 잡혀 있으면 <b>공용</b>에도 체크합니다.</li>
     </ol>
   </details>
 </div>

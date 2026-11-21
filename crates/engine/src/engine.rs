@@ -4,7 +4,8 @@
 //! 탈리 서버, 검색, 네트워크 감시를 돌린다. UI 스레드가 멈춰도 중계는 계속된다.
 //! [`EngineHandle`]의 메서드는 모두 짧게 끝나는 동기 함수라 Tauri 명령에서 바로 부를 수 있다.
 
-use std::net::Ipv4Addr;
+use std::collections::BTreeMap;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,14 +20,16 @@ use crate::atem_client::{self, AtemShared, ClientCtx, TargetSpec};
 use crate::config::{self, normalize_table, profile_key, Config};
 use crate::defaults::{
     clamp_signal_poll_secs, Timings, DEFAULT_ADDRESS_WATCH_INTERVAL, DEFAULT_MODE,
-    MAX_TALLY_CLIENTS, SIGNAL_POLL_GAP, TALLY_PORT, TALLY_SLOTS, TALLY_WEB_PORT,
+    LINK_MIN_PEER_PROTO, LINK_PORT, LINK_PROTO_VERSION, MAX_TALLY_CLIENTS, SIGNAL_POLL_GAP,
+    TALLY_PORT, TALLY_SLOTS, TALLY_WEB_PORT,
 };
 use crate::discovery::{self, DiscoveryShared};
+use crate::link::{self, LinkIdentity, LinkShared, LinkSpec};
 use crate::mixer::{identity_table, MapTable, Mixer};
 use crate::model::{
     AddressWatchStatus, AtemState, AtemStatus, AtemTarget, Command, DiscoveryStatus, Event,
-    MappingStatus, Mode, NetworkStatus, ProfileMatch, ProfileSummary, ServerStatus, Snapshot,
-    TallyClientStatus, TallyDeviceStatus, TargetOrigin,
+    LinkStatus, LinkTarget, MappingStatus, Mode, NetworkStatus, ProfileMatch, ProfileSummary,
+    ServerStatus, Snapshot, TallyClientStatus, TallyDeviceStatus, TargetOrigin,
 };
 use crate::netwatch::{self, NetShared};
 use crate::signal::{self, SignalCtx, SignalShared};
@@ -74,7 +77,33 @@ pub struct EngineOptions {
     /// 탈리 웹 요청 잠금. 엔진의 번호·신호 읽기와 주소 감시가 쓴다. 탈리 장소 이동처럼 같은 탈리에
     /// 요청하는 곳이 따로 있으면 같은 목록을 넘겨, 같은 탈리로 두 요청이 동시에 나가지 않게 한다.
     pub tally_locks: crate::probe::TallyLocks,
+    /// 두 대 연동 포트(보내는 쪽이 받는다, UDP). `None`이면 열지 않는다(보내는 쪽이 될 수 없다).
+    pub link_port: Option<u16>,
+    /// 연동 상대 화면에 보일 이 PC 이름. `None`이면 OS의 컴퓨터 이름.
+    pub link_name: Option<String>,
+    /// 연동 프로토콜 버전. 버전 불일치 시험에서만 바꾼다.
+    pub link_proto_version: u16,
+    /// 받아 주는 상대 연동 프로토콜 버전의 하한. 시험에서만 바꾼다.
+    pub link_min_peer_proto: u16,
+    /// 연동 상대에게 알릴 앱 버전. 버전 불일치 시험에서만 바꾼다.
+    pub link_app_version: String,
+    /// '이 PC에서 보내기'를 시작할 때 이 값으로 정한다(저장하지 않는다). `None`이면 설정 파일 값
+    /// (기본 꺼짐). 시뮬레이터·시험에서 쓴다.
+    pub link_send: Option<bool>,
+    /// 받기 주소 제한. `Some`이면 이 함수가 허락한 주소에서만 받는다(시작할 때 저장된 출처를 되살릴
+    /// 때도 같다). 시뮬레이터 모드에서 이 PC 밖으로 보내지 않게 할 때 쓴다.
+    pub link_target_allowed: Option<LinkTargetGuard>,
+    /// 시뮬레이터 전용: 받는 쪽 무응답 안내에서 "이 PC 네트워크가 아님"으로 볼 주소. 실제로는 이 PC
+    /// 주소를 넣어 밖으로 나가지 않으면서 '다른 건물 랜 주소' 안내를 확인하는 데 쓴다.
+    pub link_foreign_addrs: Vec<Ipv4Addr>,
+    /// 시뮬레이터·시험 전용: mDNS 검색을 끈 채(`discovery: false`) 검색 후보 목록을 이 값으로 채운다. 아무 데도
+    /// 접속하거나 묻지 않는다(자동 연결은 검색 태스크에서만 돌므로 켜지지 않는다). "이 PC에서 ATEM이 보인다"는
+    /// 조합(B1: 받는 PC 쪽에만 ATEM)을 만들 때 쓴다.
+    pub discovery_seed: Vec<crate::model::AtemCandidate>,
 }
+
+/// 받기 주소를 허락할지 정하는 함수.
+pub type LinkTargetGuard = Arc<dyn Fn(Ipv4Addr) -> bool + Send + Sync>;
 
 impl std::fmt::Debug for EngineOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -93,6 +122,15 @@ impl std::fmt::Debug for EngineOptions {
             .field("address_checker", &self.address_checker.is_some())
             .field("address_watch_page_check", &self.address_watch_page_check)
             .field("tally_locks", &self.tally_locks)
+            .field("link_port", &self.link_port)
+            .field("link_name", &self.link_name)
+            .field("link_proto_version", &self.link_proto_version)
+            .field("link_min_peer_proto", &self.link_min_peer_proto)
+            .field("link_app_version", &self.link_app_version)
+            .field("link_send", &self.link_send)
+            .field("link_target_allowed", &self.link_target_allowed.is_some())
+            .field("link_foreign_addrs", &self.link_foreign_addrs)
+            .field("discovery_seed", &self.discovery_seed)
             .finish()
     }
 }
@@ -114,6 +152,15 @@ impl Default for EngineOptions {
             address_checker: None,
             address_watch_page_check: true,
             tally_locks: crate::probe::TallyLocks::new(),
+            link_port: Some(LINK_PORT),
+            link_name: None,
+            link_proto_version: LINK_PROTO_VERSION,
+            link_min_peer_proto: LINK_MIN_PEER_PROTO,
+            link_app_version: env!("CARGO_PKG_VERSION").to_string(),
+            link_send: None,
+            link_target_allowed: None,
+            link_foreign_addrs: Vec::new(),
+            discovery_seed: Vec::new(),
         }
     }
 }
@@ -139,6 +186,37 @@ pub enum EngineError {
     /// 엔진이 내려가는 중이거나 이미 내려갔다.
     #[error("엔진이 종료 중이라 명령을 받을 수 없습니다.")]
     ShuttingDown,
+    /// 보내는 PC 주소 형식이 틀렸다.
+    #[error("{0}")]
+    InvalidLinkAddress(String),
+    /// 자기 자신(이 PC)의 주소를 넣었다.
+    #[error("{0}은(는) 이 PC 자신의 주소입니다. 보내는 PC(ATEM이 연결된 PC)의 주소를 넣으세요.")]
+    LinkSelfAddress(String),
+    /// 넣은 주소가 검색된 ATEM이다.
+    #[error("{ip}은(는) ATEM({name})입니다. ATEM이 이 PC와 같은 네트워크에 있으면 메인의 'IP 주소로 직접 연결'에 {ip}를 넣어 ATEM에 직접 연결하세요. ATEM이 다른 건물에 있으면 ATEM 옆 PC의 TallyBridge에서 보내고, 여기에는 그 PC의 주소(Tailscale 100.x)를 넣습니다.")]
+    LinkLooksLikeAtem {
+        /// ATEM 이름.
+        name: String,
+        /// 주소.
+        ip: String,
+    },
+    /// 확인창을 연 뒤 출처·설정이 바뀌어 그 확인으로는 실행하지 않았다.
+    #[error(
+        "확인한 뒤 연결 상태가 바뀌어 실행하지 않았습니다. 바뀐 상태를 확인하고 다시 시도하세요."
+    )]
+    StaleConfirm,
+    /// 이 PC가 그 PC에 보내고 있다(서로 받기).
+    #[error("이 PC가 지금 {0}에 보내고 있어 그 PC에서 받을 수 없습니다(서로 받기). ATEM이 연결된 PC가 보내는 쪽, 탈리가 붙은 PC가 받는 쪽입니다.")]
+    LinkLoop(String),
+    /// 받는 중에는 매핑을 바꿀 수 없다.
+    #[error("다른 TallyBridge에서 받는 중이라 번호 매핑을 바꿀 수 없습니다. 매핑은 보내는 PC(ATEM이 연결된 PC)에서 한 번만 적용합니다.")]
+    MappingLocked,
+    /// 그런 받는 PC가 없다.
+    #[error("붙어 있는 받는 PC가 아닙니다: {0}")]
+    UnknownLinkReceiver(String),
+    /// 이 실행에서는 그 주소에서 받을 수 없다(시뮬레이터 모드는 이 PC 주소로만).
+    #[error("시뮬레이터 모드에서는 이 PC의 주소로만 받습니다. {0} 은(는) 이 PC 주소가 아닙니다.")]
+    LinkTargetNotAllowed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +245,22 @@ struct Inner {
     address_watch_interval: Duration,
     target_tx: watch::Sender<TargetSpec>,
     bind_tx: watch::Sender<BindSpec>,
+    /// 두 대 연동 상태(보내는 쪽 받는 PC 목록, 받는 쪽 출처).
+    link: Arc<LinkShared>,
+    /// 받는 쪽 지시(다른 TallyBridge 주소).
+    link_tx: watch::Sender<LinkSpec>,
+    /// 이 PC의 연동 식별 정보.
+    link_identity: LinkIdentity,
+    /// 연동 포트를 여는지(보내는 쪽이 될 수 있는지).
+    link_enabled: bool,
+    /// '이 PC에서 보내기'가 켜져 있는지.
+    link_send: AtomicBool,
+    /// 받기 주소 제한.
+    link_guard: Option<LinkTargetGuard>,
+    /// 받기 시작 직전의 연결(처음부터 거절되면 되돌린다). (받는 쪽 세대, 예전 연결)
+    /// 마지막으로 실제 연결됐던 출처와 그 이름(ATEM 장비 확인 또는 링크 첫 상태). 새 출처가 거절되면 화면이
+    /// '이전 출처로 다시 연결' 버튼에 보인다(사용자가 눌러야 연결한다. 저절로 되돌리지 않는다). 저장하지 않는다.
+    last_connected: Mutex<Option<(crate::model::SourceRef, String)>>,
     events: broadcast::Sender<Event>,
     save_tx: mpsc::UnboundedSender<()>,
     /// 사용자가 끊기를 누른 뒤에는 다시 연결을 누를 때까지 자동 연결하지 않는다.
@@ -180,6 +274,8 @@ struct Inner {
     command_lock: Mutex<()>,
     /// 설정 파일 쓰기를 한 번에 하나씩만 하게 하는 잠금(백그라운드 저장과 종료 저장 공통).
     save_lock: Mutex<()>,
+    /// 기존 설정 파일을 읽지 못해(옆으로 치우지도 못해) 이번 실행에서는 저장하지 않는다(원본 보호).
+    save_blocked: bool,
     max_clients: usize,
     settle: Duration,
 }
@@ -197,11 +293,252 @@ impl Inner {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
+    /// 다른 TallyBridge에서 받는 중인지(받기를 정해 둔 상태, 연결 여부와 무관).
+    /// 지금 장비 키(장비별 화면 설정을 저장하는 키): 받는 중이면 보내는 PC가 알린 장비, 아니면 이 PC가 확인한 장비.
+    fn device_key(&self) -> Option<String> {
+        if self.receiving() {
+            return lock(&self.link.inner)
+                .source
+                .as_ref()
+                .and_then(|row| row.data.as_ref())
+                .and_then(|data| data.profile_key.clone());
+        }
+        lock(&self.active).as_ref().map(|active| active.key.clone())
+    }
+
+    /// 지금 출처(엔진의 대상 기준). 확인창이 연 때의 출처와 비교한다.
+    fn current_source(&self) -> crate::model::SourceRef {
+        use crate::model::SourceRef;
+        if let Some(target) = self.link_tx.borrow().target {
+            return SourceRef::Link {
+                ip: target.ip,
+                port: target.port,
+            };
+        }
+        match self.target_tx.borrow().target {
+            Some(target) => SourceRef::Atem {
+                ip: target.ip,
+                port: target.port,
+            },
+            None => SourceRef::None,
+        }
+    }
+
+    fn receiving(&self) -> bool {
+        self.link_tx.borrow().target.is_some()
+    }
+
+    /// 받는 쪽 출처를 바꾼다(`None` = 받지 않음). `command_lock`을 쥔 채 부른다. 새 세대를 돌려준다.
+    ///
+    /// - `stopped`: 멈춘 채로 둔다(사용자가 다시 받기를 누를 때까지 붙지 않는다).
+    /// - `retry_token`: 사용자가 누른 '받기 시작'·'다시 받기'의 1회용 번호(0 = 사용자 요청 아님).
+    fn set_link(
+        &self,
+        target: Option<LinkTarget>,
+        stopped: Option<crate::model::LinkProblemCode>,
+        retry_token: u64,
+    ) -> u64 {
+        if target.is_some() && self.is_shutting_down() {
+            return self.link_tx.borrow().generation;
+        }
+        if target.is_none() && !self.receiving() {
+            return self.link_tx.borrow().generation;
+        }
+        let generation = self.link_tx.borrow().generation.wrapping_add(1);
+        // 출처가 바뀌는 순간 예전 출처의 불이 남지 않게 먼저 끄고, 믹서가 새 세대의 플래그만 받게 한다
+        // (예전 출처의 늦은 패킷은 믹서가 같은 잠금 안에서 버린다).
+        self.mixer.set_from_link(target.is_some(), generation);
+        self.link_tx.send_modify(|spec| {
+            spec.target = target;
+            spec.stopped = target.and(stopped);
+            spec.retry_token = if target.is_some() { retry_token } else { 0 };
+            spec.generation = generation;
+        });
+        self.emit(Event::LinkChanged);
+        generation
+    }
+
+    /// 받는 쪽이 알린 일을 처리한다.
+    fn link_event(&self, event: link::client::ClientEvent) {
+        use link::client::ClientEvent;
+        let _command = lock(&self.command_lock);
+        let current = self.link_tx.borrow().generation;
+        match event {
+            ClientEvent::Connected { generation } => {
+                if generation == current {
+                    // 이 출처에서 받기 시작했다. '이전 출처로 다시 연결'에 보일 마지막으로 연결됐던 출처다.
+                    if let Some(target) = self.link_tx.borrow().target {
+                        let label = lock(&self.link.inner)
+                            .source
+                            .as_ref()
+                            .and_then(|row| row.peer.as_ref().map(|peer| peer.name.clone()))
+                            .unwrap_or_else(|| format!("TallyBridge {}", target.ip));
+                        *lock(&self.last_connected) = Some((
+                            crate::model::SourceRef::Link {
+                                ip: target.ip,
+                                port: target.port,
+                            },
+                            label,
+                        ));
+                    }
+                }
+            }
+            ClientEvent::Stopped {
+                generation,
+                problem,
+            } => {
+                if generation != current || !self.receiving() {
+                    return;
+                }
+                // 보내는 쪽이 끊었다. 재시작 뒤에도 사용자가 다시 받기를 누를 때까지 붙지 않는다.
+                lock(&self.config).link_stopped = Some(problem.code);
+                self.request_save();
+            }
+        }
+    }
+
+    /// 이 주소가 이 PC가 아는 ATEM이면 그 이름(검색 후보, 예전에 연결한 장비).
+    fn known_atem(&self, ip: Ipv4Addr) -> Option<String> {
+        if let Some(candidate) = lock(&self.discovery.inner)
+            .candidates
+            .iter()
+            .find(|c| c.ip == ip)
+        {
+            return Some(candidate.name.clone());
+        }
+        let config = lock(&self.config);
+        config
+            .seen_atems
+            .iter()
+            .find(|seen| seen.ip == ip)
+            .map(|seen| seen.product_name.clone())
+            .or_else(|| {
+                config
+                    .profiles
+                    .values()
+                    .find(|p| p.ip == ip)
+                    .map(|p| p.product_name.clone())
+            })
+    }
+
+    /// 보내는 쪽이 받는 PC에게 알릴 이 PC의 상태.
+    #[cfg(test)]
+    fn sender_meta(&self) -> link::server::SenderMeta {
+        self.sender_state().0
+    }
+
+    /// 보내는 쪽이 받는 PC에게 보낼 상태와 탈리 출력 플래그. 출력·입력별 상태·모드·매핑은 믹서에서 한
+    /// 잠금으로 함께 읽는다(서로 다른 시점의 값이 한 상태 패킷에 섞이지 않게).
+    fn sender_state(&self) -> (link::server::SenderMeta, crate::mixer::Frame) {
+        let (atem_state, has_target, product_name, input_count) = {
+            let atem = lock(&self.atem.inner);
+            (
+                atem.state,
+                atem.target.is_some(),
+                atem.product_name.clone(),
+                atem.input_count,
+            )
+        };
+        let view = self.mixer.link_view(input_count);
+        let profile_key = lock(&self.active).as_ref().map(|a| a.key.clone());
+        let table = if profile_key.is_some() {
+            view.table
+        } else {
+            identity_table()
+        };
+        // 탈리 수는 살아 있는 세션 수로 센다(실기에서는 IP 하나 = 탈리 한 대와 같다).
+        let sender_tallies: u32 = lock(&self.server.inner)
+            .devices
+            .iter()
+            .map(|d| d.active_sessions)
+            .sum();
+        let sees_atem = !lock(&self.discovery.inner).candidates.is_empty();
+        let (aliases, names_pending, name, source_node) = {
+            let link = lock(&self.link.inner);
+            // 카메라 이름이 다른 장비(장비 키)의 것이면 보내지 않고 "확인 중"으로 알린다(장비를 막 바꾼 직후).
+            let pending = link
+                .labels_key
+                .as_ref()
+                .is_some_and(|key| Some(key) != profile_key.as_ref());
+            (
+                if pending {
+                    Vec::new()
+                } else {
+                    link.labels
+                        .iter()
+                        .map(|(slot, name)| (*slot, name.clone()))
+                        .collect()
+                },
+                pending,
+                link.name.clone(),
+                link.source
+                    .as_ref()
+                    .and_then(|s| s.peer.as_ref())
+                    .map_or(0, |p| p.node),
+            )
+        };
+        let meta = link::server::SenderMeta {
+            atem_connected: atem_state == AtemState::Connected,
+            has_atem_target: has_target,
+            atem_state: Some(atem_state),
+            mode: view.mode,
+            input_count,
+            sender_tallies,
+            table,
+            product_name,
+            profile_key,
+            aliases,
+            names_pending,
+            receiving: self.receiving().then_some(source_node),
+            sees_atem,
+            name,
+            send_enabled: self.link_send.load(Ordering::Relaxed),
+            inputs: view.inputs,
+        };
+        (meta, view.frame)
+    }
+
+    /// 받는 쪽이 보내는 쪽에 알릴 이 PC의 탈리 접속 정보.
+    fn link_report(&self) -> link::wire::Report {
+        let (count, mut numbers, unknown) = {
+            let server = lock(&self.server.inner);
+            let active: Vec<&crate::tally_server::DeviceRow> = server
+                .devices
+                .iter()
+                .filter(|d| d.active_sessions > 0)
+                .collect();
+            (
+                active.iter().map(|d| d.active_sessions).sum::<u32>(),
+                active
+                    .iter()
+                    .filter_map(|d| d.tally_no)
+                    .collect::<Vec<u8>>(),
+                active
+                    .iter()
+                    .filter(|d| d.tally_no.is_none())
+                    .map(|d| d.active_sessions)
+                    .sum::<u32>(),
+            )
+        };
+        numbers.sort_unstable();
+        numbers.dedup();
+        link::wire::Report {
+            tally_count: count,
+            sees_atem: !lock(&self.discovery.inner).candidates.is_empty(),
+            numbers,
+            unknown,
+        }
+    }
+
     /// 접속 대상을 바꾼다. `command_lock`을 쥔 채 부른다.
     fn set_target(&self, target: Option<AtemTarget>, origin: Option<TargetOrigin>) {
         if target.is_some() && self.is_shutting_down() {
             // 종료 중에는 다시 붙지 않는다(끈 탈리가 다시 켜진 채 남지 않게).
             return;
+        }
+        if target.is_some() {
+            // 한 번에 한 출처만: ATEM에 붙으면 받기는 그만둔다.
+            self.set_link(None, None, 0);
         }
         *lock(&self.active) = None;
         // 대상이 바뀌는 순간 예전 장비의 상태로 불이 켜져 있지 않게 먼저 끈다.
@@ -213,6 +550,29 @@ impl Inner {
         });
     }
 
+    /// ATEM에서 초기 동기화를 마쳐 송출을 시작했다(연결됨). 이때만 '이전 출처로 다시 연결'에 보일 마지막으로
+    /// 연결됐던 출처를 이 ATEM으로 바꾼다(제품명만 보내고 동기화하지 못한 ATEM이 정상 출처를 덮지 않게).
+    fn atem_connected(&self, target: AtemTarget) {
+        let _command = lock(&self.command_lock);
+        if self.target_tx.borrow().target != Some(target) {
+            return;
+        }
+        // 이 ATEM을 식별할 때 기록한 제품명(없으면 클라이언트가 아는 이름).
+        let name = lock(&self.active)
+            .as_ref()
+            .filter(|device| device.ip == target.ip)
+            .map(|device| device.product_name.clone())
+            .or_else(|| lock(&self.atem.inner).product_name.clone())
+            .unwrap_or_else(|| "ATEM".to_string());
+        *lock(&self.last_connected) = Some((
+            crate::model::SourceRef::Atem {
+                ip: target.ip,
+                port: target.port,
+            },
+            format!("{} ({})", name.trim(), target.ip),
+        ));
+    }
+
     /// ATEM 제품명을 알았다. 저장된 매핑이 있으면 송출 시작 전에 적용한다.
     fn identified(&self, product_name: &str, target: AtemTarget) {
         // 매핑 변경 명령과 섞이면 방금 저장한 표 대신 예전 표가 적용될 수 있어 같이 직렬화한다.
@@ -220,7 +580,11 @@ impl Inner {
         if self.target_tx.borrow().target != Some(target) {
             return;
         }
+        // 복구용 이전 출처는 여기(제품명만 안 때)가 아니라 초기 동기화를 마친 뒤(atem_connected)에 갱신한다.
         let key = profile_key(product_name, target.ip);
+        if lock(&self.config).remember_atem(target.ip, product_name) {
+            self.request_save();
+        }
         let resolution = lock(&self.config).resolve_profile(product_name, target.ip);
         let table = resolution.table;
         self.mixer.set_table(table);
@@ -278,7 +642,9 @@ impl Inner {
         if self.is_shutting_down()
             || self.auto_suppressed.load(Ordering::Relaxed)
             || !lock(&self.config).auto_connect
+            || self.receiving()
         {
+            // 다른 TallyBridge에서 받는 동안에는 ATEM에 저절로 붙지 않는다(한 번에 한 출처).
             return;
         }
         let candidate = {
@@ -327,6 +693,11 @@ impl Inner {
         let Some(dir) = self.data_dir.as_ref() else {
             return Ok(());
         };
+        if self.save_blocked {
+            // 읽지 못한 원본을 기본값으로 덮어쓰지 않는다(시작 경고로 알렸다).
+            debug!("설정 저장 잠금 중이라 저장하지 않음");
+            return Ok(());
+        }
         let _saving = lock(&self.save_lock);
         let config = lock(&self.config).clone();
         config::save_atomic(dir, &config)
@@ -372,31 +743,392 @@ impl EngineHandle {
     }
 
     /// 주소가 정해진 ATEM에 연결한다. 엔진이 종료 중이면 받지 않는다.
+    /// 화면이 보낸 상태 변경 명령을 적용한다. 확인창을 거치는 명령은 확인창이 가리킨 대상(지금 출처·장비·받을
+    /// 네트워크·역할)을 함께 보내고, 명령 잠금 안에서 그 대상이 그대로일 때만 실행한다. 바뀌었으면
+    /// [`EngineError::StaleConfirm`]으로 거절하고 화면은 바뀐 상태로 다시 확인받는다.
+    pub fn apply(
+        &self,
+        control: crate::model::Control,
+    ) -> Result<crate::model::ControlOutcome, EngineError> {
+        use crate::model::{Control, ControlOutcome};
+        // 잠금 밖에서 해도 되는 형식 검사.
+        let link_target = match &control {
+            Control::ConnectLink { address, .. } => Some(self.link_target_of(address)?),
+            _ => None,
+        };
+        let atem_target = match &control {
+            Control::ConnectAtem { address, .. } => Some(
+                AtemTarget::parse(address)
+                    .ok_or_else(|| EngineError::InvalidAddress(address.trim().to_string()))?,
+            ),
+            _ => None,
+        };
+        let _command = lock(&self.inner.command_lock);
+        if self.inner.is_shutting_down() {
+            return Err(EngineError::ShuttingDown);
+        }
+        let same_source = |from| {
+            if self.inner.current_source() == from {
+                Ok(())
+            } else {
+                Err(EngineError::StaleConfirm)
+            }
+        };
+        let same_device = |device: &str| {
+            if lock(&self.inner.active)
+                .as_ref()
+                .is_some_and(|active| active.key == device)
+            {
+                Ok(())
+            } else {
+                Err(EngineError::StaleConfirm)
+            }
+        };
+        match control {
+            Control::ConnectAtem { from, .. } => {
+                same_source(from)?;
+                let target = atem_target.ok_or(EngineError::StaleConfirm)?;
+                self.connect_target_locked(target);
+                Ok(ControlOutcome::Atem { target })
+            }
+            Control::ConnectLink { from, .. } => {
+                same_source(from)?;
+                let target = link_target.ok_or(EngineError::StaleConfirm)?;
+                let outcome = self.connect_link_locked(target)?;
+                Ok(ControlOutcome::Link { outcome })
+            }
+            Control::Disconnect { from } => {
+                same_source(from)?;
+                self.disconnect_locked();
+                Ok(ControlOutcome::Done)
+            }
+            Control::SetLinkSend { enabled } => {
+                self.set_link_send_locked(enabled);
+                Ok(ControlOutcome::Done)
+            }
+            Control::KickReceiver { ip, port, install } => {
+                // 연동 서버가 없는 구성이면 처리할 태스크가 없다: 맡기지 않고 바로 알린다.
+                if !self.inner.link_enabled {
+                    return Err(EngineError::UnknownLinkReceiver(format!("{ip}:{port}")));
+                }
+                let install = u64::from_str_radix(install.trim(), 16)
+                    .map_err(|_| EngineError::UnknownLinkReceiver(format!("{ip}:{port}")))?;
+                // 세션을 가진 서버가 처리 시점에 그 PC인지 확인하고 결과를 남긴다(화면은 결과가 올 때까지 처리 중).
+                let request = self
+                    .inner
+                    .link
+                    .request_kick(SocketAddrV4::new(ip, port), install);
+                Ok(ControlOutcome::KickRequested { request })
+            }
+            Control::SetMode { mode, receiving } => {
+                if self.inner.receiving() != receiving {
+                    return Err(EngineError::StaleConfirm);
+                }
+                self.set_mode_locked(mode);
+                Ok(ControlOutcome::Done)
+            }
+            Control::SetMappingEntry {
+                slot,
+                input,
+                device,
+            } => {
+                same_device(&device)?;
+                self.set_mapping_entry_locked(slot, input)?;
+                Ok(ControlOutcome::Done)
+            }
+            Control::ResetMapping { device } => {
+                if self.inner.receiving() {
+                    return Err(EngineError::MappingLocked);
+                }
+                // 확인창이 본 장비가 지금 장비일 때만(그 사이 다른 장비가 활성화됐으면 그 장비의 매핑을 바꾸지 않는다).
+                same_device(&device)?;
+                self.set_mapping_locked(identity_table(), None)?;
+                Ok(ControlOutcome::Done)
+            }
+            Control::SetBind { ip, from } => {
+                if self.inner.bind_tx.borrow().ip != from {
+                    return Err(EngineError::StaleConfirm);
+                }
+                self.set_bind_interface_locked(ip);
+                Ok(ControlOutcome::Done)
+            }
+            Control::SetSignalPoll { seconds } => Ok(ControlOutcome::SignalPoll {
+                seconds: self.set_signal_poll_locked(seconds),
+            }),
+        }
+    }
+
+    /// 지금 활성 장비 키가 `device`일 때만 `work`를 명령 잠금 안에서 실행한다(장비별 화면 설정처럼 엔진 밖 상태를
+    /// 바꾸는 명령용). `work`는 엔진의 다른 명령(명령 잠금을 잡는 함수)을 부르면 안 된다.
+    pub fn with_device<R>(&self, device: &str, work: impl FnOnce() -> R) -> Result<R, EngineError> {
+        let _command = lock(&self.inner.command_lock);
+        if self.inner.device_key().as_deref() != Some(device) {
+            return Err(EngineError::StaleConfirm);
+        }
+        Ok(work())
+    }
+
     pub fn connect_target(&self, target: AtemTarget) -> Result<(), EngineError> {
         let _command = lock(&self.inner.command_lock);
         if self.inner.is_shutting_down() {
             return Err(EngineError::ShuttingDown);
         }
-        self.inner.auto_suppressed.store(false, Ordering::Relaxed);
-        lock(&self.inner.config).atem_target = Some(target);
-        self.inner
-            .set_target(Some(target), Some(TargetOrigin::Manual));
-        self.inner.request_save();
+        self.connect_target_locked(target);
         Ok(())
     }
 
-    /// ATEM 연결을 끊는다. 탈리는 모두 꺼지고, 다시 연결하기 전까지 자동 연결도 하지 않는다.
+    /// `command_lock`을 쥔 채 부른다.
+    fn connect_target_locked(&self, target: AtemTarget) {
+        self.inner.auto_suppressed.store(false, Ordering::Relaxed);
+        {
+            let mut config = lock(&self.inner.config);
+            config.atem_target = Some(target);
+            config.link_source = None;
+            config.link_stopped = None;
+        }
+        self.inner
+            .set_target(Some(target), Some(TargetOrigin::Manual));
+        self.inner.request_save();
+    }
+
+    /// ATEM 연결(또는 다른 TallyBridge에서 받기)을 끊는다. 탈리는 모두 꺼지고, 다시 연결하기
+    /// 전까지 자동 연결도 하지 않는다.
     pub fn disconnect(&self) {
         let _command = lock(&self.inner.command_lock);
+        self.disconnect_locked();
+    }
+
+    /// `command_lock`을 쥔 채 부른다.
+    fn disconnect_locked(&self) {
         self.inner.auto_suppressed.store(true, Ordering::Relaxed);
-        lock(&self.inner.config).atem_target = None;
+        {
+            let mut config = lock(&self.inner.config);
+            config.atem_target = None;
+            config.link_source = None;
+            config.link_stopped = None;
+        }
+        self.inner.set_link(None, None, 0);
         self.inner.set_target(None, None);
         self.inner.request_save();
+    }
+
+    /// 다른 TallyBridge(보내는 쪽)에서 받는다. `address`는 "IP" 또는 "IP:포트"(기본 9911).
+    ///
+    /// ATEM 연결은 끊는다(한 번에 한 출처). 받는 동안 이 PC는 받은 탈리 플래그를 매핑 없이 그대로
+    /// 자기 탈리에게 보낸다. 다음 실행 때도 다시 받는다.
+    ///
+    /// 바로 거절하는 경우: 형식이 틀림, 9910, 이 PC 자신의 연동 주소, 이 PC가 지금 그 PC에 보내는
+    /// 중(서로 받기), 검색된 ATEM의 주소.
+    pub fn connect_link(&self, address: &str) -> Result<LinkTarget, EngineError> {
+        self.connect_link_detailed(address)
+            .map(|outcome| outcome.target)
+    }
+
+    /// [`Self::connect_link`]과 같고, 같은 출처를 이미 받는 중(또는 확인 중)이라 그대로 두었는지도 돌려준다. 이 판정은
+    /// 명령 잠금 안에서 한다(화면 사본으로 판정하면 직전의 다른 선택을 놓친다).
+    pub fn connect_link_detailed(
+        &self,
+        address: &str,
+    ) -> Result<crate::model::LinkConnectOutcome, EngineError> {
+        let target = self.link_target_of(address)?;
+        let _command = lock(&self.inner.command_lock);
+        if self.inner.is_shutting_down() {
+            return Err(EngineError::ShuttingDown);
+        }
+        self.connect_link_locked(target)
+    }
+
+    /// 받기 주소를 해석한다(잠금 밖에서 해도 되는 형식 검사).
+    fn link_target_of(&self, address: &str) -> Result<LinkTarget, EngineError> {
+        // 'IP:9910'은 계속 거부한다. 그 주소가 이 PC가 아는 ATEM이면 ATEM 직접 연결로 안내한다.
+        if let Ok(addr) = address.trim().parse::<SocketAddrV4>() {
+            if addr.port() == atem_proto::ATEM_PORT {
+                if let Some(name) = self.inner.known_atem(*addr.ip()) {
+                    return Err(EngineError::LinkLooksLikeAtem {
+                        name,
+                        ip: addr.ip().to_string(),
+                    });
+                }
+            }
+        }
+        LinkTarget::parse(address).map_err(EngineError::InvalidLinkAddress)
+    }
+
+    /// 받기를 시작한다. `command_lock`을 쥔 채 부른다.
+    fn connect_link_locked(
+        &self,
+        target: LinkTarget,
+    ) -> Result<crate::model::LinkConnectOutcome, EngineError> {
+        let inner = &self.inner;
+        if inner
+            .link_guard
+            .as_ref()
+            .is_some_and(|allowed| !allowed(target.ip))
+        {
+            return Err(EngineError::LinkTargetNotAllowed(target.ip.to_string()));
+        }
+        if inner.link_enabled {
+            let own_port = lock(&inner.link.inner).port;
+            let local = target.ip.is_loopback()
+                || lock(&inner.net.inner)
+                    .addrs
+                    .iter()
+                    .any(|a| a.ip == target.ip);
+            if local && target.port == own_port {
+                return Err(EngineError::LinkSelfAddress(target.ip.to_string()));
+            }
+        }
+        let sending_to_it = lock(&inner.link.inner)
+            .receivers
+            .iter()
+            .any(|r| *r.addr.ip() == target.ip && r.ident.link_port == target.port);
+        if sending_to_it {
+            return Err(EngineError::LinkLoop(target.ip.to_string()));
+        }
+        if let Some(candidate) = lock(&inner.discovery.inner)
+            .candidates
+            .iter()
+            .find(|c| c.ip == target.ip)
+        {
+            return Err(EngineError::LinkLooksLikeAtem {
+                name: candidate.name.clone(),
+                ip: target.ip.to_string(),
+            });
+        }
+        // 지금 정상으로 받는 중(또는 확인 중)인 같은 출처를 다시 제출하면 아무것도 바꾸지 않는다: 새 세션을 열면
+        // 출력이 지워져 방송 중 탈리가 꺼진다. 멈춤·거절·끊김·무응답 상태에서 누른 다시 받기만 새 세션을 연다.
+        {
+            let spec = *inner.link_tx.borrow();
+            let active = lock(&inner.link.inner)
+                .source
+                .as_ref()
+                .filter(|row| {
+                    row.target == target
+                        && matches!(
+                            row.state,
+                            crate::model::LinkState::Connected
+                                | crate::model::LinkState::Connecting
+                                | crate::model::LinkState::Handshaking
+                        )
+                })
+                .map(|row| row.state);
+            if spec.target == Some(target)
+                && spec.stopped.is_none()
+                && inner.target_tx.borrow().target.is_none()
+                && active.is_some()
+            {
+                return Ok(crate::model::LinkConnectOutcome {
+                    target,
+                    kept: true,
+                    state: active,
+                });
+            }
+        }
+        {
+            let mut config = lock(&inner.config);
+            config.atem_target = None;
+            config.link_source = Some(target);
+            config.link_stopped = None;
+        }
+        inner.auto_suppressed.store(false, Ordering::Relaxed);
+        inner.set_target(None, None);
+        // 누를 때마다 새 1회용 번호(보내는 쪽이 같은 번호로는 끊은 기록을 두 번 풀지 않는다).
+        inner.set_link(Some(target), None, link::random_node());
+        inner.request_save();
+        Ok(crate::model::LinkConnectOutcome {
+            target,
+            kept: false,
+            state: None,
+        })
+    }
+
+    /// '이 PC에서 보내기'(보내는 쪽 역할)를 켜거나 끈다. 끄면 붙어 있던 받는 PC는 모두 끊긴다.
+    /// 설정에 기억한다.
+    pub fn set_link_send(&self, enabled: bool) {
+        let _command = lock(&self.inner.command_lock);
+        self.set_link_send_locked(enabled);
+    }
+
+    /// `command_lock`을 쥔 채 부른다.
+    fn set_link_send_locked(&self, enabled: bool) {
+        self.inner.link_send.store(enabled, Ordering::Relaxed);
+        lock(&self.inner.config).link_send = enabled;
+        if enabled {
+            // "보내기 꺼짐" 거절 기록은 지우지 않는다: 그 PC가 이전 연결로 되돌아갔으면 다시 요청하지 않으므로,
+            // 그 PC가 붙거나(붙으면 그 PC 기록을 지운다) 기록이 만료될 때까지 수동 복구 안내를 보여 준다.
+        } else {
+            // 일부러 보내기를 껐다. 응답 없이 사라진 받는 PC 기록도 더 이상 문제가 아니다(화면은 단독 운용으로 돌아간다).
+            lock(&self.inner.link.inner).departed.clear();
+        }
+        self.inner.link.wake.notify_one();
+        self.inner.emit(Event::LinkChanged);
+        self.inner.request_save();
+    }
+
+    /// 보내는 쪽: 붙어 있는 받는 PC 하나를 끊는다. 끊긴 PC는 사용자가 다시 받기를 누를 때까지
+    /// 붙지 않는다(10초 안에 다시 오면 거절). 지금 목록에서 찾은 그 PC의 설치 번호를 함께 맡겨, 서버가 처리할 때
+    /// 그 주소를 다른 PC가 쓰고 있으면 끊지 않는다(앱 경로와 같은 조건). 요청 번호를 돌려준다(결과는
+    /// `link.kicks`에 같은 번호로 나온다).
+    pub fn kick_link_receiver(&self, ip: Ipv4Addr, port: u16) -> Result<u64, EngineError> {
+        let addr = SocketAddrV4::new(ip, port);
+        // 연동 서버가 없는 구성이면 처리할 태스크가 없다(맡기지 않는다).
+        if !self.inner.link_enabled {
+            return Err(EngineError::UnknownLinkReceiver(addr.to_string()));
+        }
+        let install = lock(&self.inner.link.inner)
+            .receivers
+            .iter()
+            .find(|r| r.addr == addr)
+            .map(|r| r.ident.install)
+            .ok_or_else(|| EngineError::UnknownLinkReceiver(addr.to_string()))?;
+        Ok(self.inner.link.request_kick(addr, install))
+    }
+
+    /// 보내는 쪽: 받는 PC에 함께 보낼 카메라 이름(탈리 번호 → 이름). 저장하지 않는다(화면 설정이
+    /// 원본이고 화면 쪽이 주기적으로 다시 넘긴다).
+    ///
+    /// `device_key`는 이 이름이 어느 장비(장비 키 "제품명@IP")의 것인지다. 지금 장비와 다르면 보내지 않고
+    /// 받는 쪽에 "확인 중"으로 알린다. `None`은 장비를 따지지 않는다(시험·명령줄 도구용).
+    pub fn set_link_labels(&self, device_key: Option<&str>, labels: &BTreeMap<u8, String>) {
+        let clean: BTreeMap<u8, String> = labels
+            .iter()
+            .filter(|(slot, _)| (1..=TALLY_SLOTS as u8).contains(*slot))
+            .map(|(slot, name)| (*slot, name.trim().chars().take(32).collect::<String>()))
+            .filter(|(_, name)| !name.is_empty())
+            .collect();
+        let changed = {
+            let mut link = lock(&self.inner.link.inner);
+            let key = device_key.map(str::to_string);
+            let changed = link.labels != clean || link.labels_key != key;
+            link.labels = clean;
+            link.labels_key = key;
+            changed
+        };
+        if changed {
+            self.inner.link.wake.notify_one();
+        }
+    }
+
+    /// 연동 상대 화면에 보일 이 PC 이름을 정한다(빈 값이면 컴퓨터 이름). 저장하지 않는다.
+    pub fn set_link_name(&self, name: &str) {
+        let name: String = name.trim().chars().take(40).collect();
+        let name = if name.is_empty() {
+            link::default_pc_name()
+        } else {
+            name
+        };
+        lock(&self.inner.link.inner).name = name;
+        self.inner.link.wake.notify_one();
     }
 
     /// 송출 기준 모드를 바꾼다. 바로 반영되고 설정에 기억한다.
     pub fn set_mode(&self, mode: Mode) {
         let _command = lock(&self.inner.command_lock);
+        self.set_mode_locked(mode);
+    }
+
+    /// `command_lock`을 쥔 채 부른다.
+    fn set_mode_locked(&self, mode: Mode) {
         lock(&self.inner.config).mode = Some(mode);
         self.inner.mixer.set_mode(mode);
         self.inner.emit(Event::ModeChanged { mode });
@@ -407,6 +1139,10 @@ impl EngineHandle {
     pub fn set_mapping(&self, table: &[u16], profile_key: Option<&str>) -> Result<(), EngineError> {
         let table = normalize_table(table).map_err(EngineError::InvalidMapping)?;
         let _command = lock(&self.inner.command_lock);
+        if self.inner.receiving() {
+            // 매핑은 보내는 쪽에서 한 번만 적용한다(두 번 적용 금지).
+            return Err(EngineError::MappingLocked);
+        }
         self.set_mapping_locked(table, profile_key)
     }
 
@@ -463,6 +1199,20 @@ impl EngineHandle {
         // 표를 읽고 한 칸을 고쳐 적용하는 동안 다른 매핑 명령이 끼어들지 못하게 한다.
         // 그러지 않으면 서로 다른 칸을 동시에 고칠 때 한쪽 변경이 사라진다.
         let _command = lock(&self.inner.command_lock);
+        self.set_mapping_entry_locked(slot, input)
+    }
+
+    /// `command_lock`을 쥔 채 부른다.
+    fn set_mapping_entry_locked(&self, slot: u8, input: u16) -> Result<(), EngineError> {
+        let index = usize::from(slot);
+        if !(1..=TALLY_SLOTS).contains(&index) {
+            return Err(EngineError::InvalidMapping(format!(
+                "탈리 번호는 1~{TALLY_SLOTS}이어야 합니다(받은 값 {slot})."
+            )));
+        }
+        if self.inner.receiving() {
+            return Err(EngineError::MappingLocked);
+        }
         if lock(&self.inner.active).is_none() {
             return Err(EngineError::NoActiveDevice);
         }
@@ -496,6 +1246,11 @@ impl EngineHandle {
     /// 끊겼다가 스스로 다시 붙는다.
     pub fn set_bind_interface(&self, ip: Ipv4Addr) {
         let _command = lock(&self.inner.command_lock);
+        self.set_bind_interface_locked(ip);
+    }
+
+    /// `command_lock`을 쥔 채 부른다.
+    fn set_bind_interface_locked(&self, ip: Ipv4Addr) {
         lock(&self.inner.config).bind_ip = (!ip.is_unspecified()).then_some(ip);
         self.inner.bind_tx.send_if_modified(|spec| {
             if spec.ip == ip {
@@ -522,8 +1277,13 @@ impl EngineHandle {
     /// 탈리 신호 세기를 읽는 주기(초)를 정한다. 0이면 끈다. 실제로 적용한 값을 돌려준다
     /// (10초보다 짧으면 10초, 1시간보다 길면 1시간). 설정에 기억한다.
     pub fn set_signal_poll(&self, seconds: u32) -> u32 {
-        let seconds = clamp_signal_poll_secs(seconds);
         let _command = lock(&self.inner.command_lock);
+        self.set_signal_poll_locked(seconds)
+    }
+
+    /// `command_lock`을 쥔 채 부른다.
+    fn set_signal_poll_locked(&self, seconds: u32) -> u32 {
+        let seconds = clamp_signal_poll_secs(seconds);
         lock(&self.inner.config).signal_poll_secs = Some(seconds);
         self.inner.signal_tx.send_if_modified(|current| {
             let changed = *current != seconds;
@@ -590,6 +1350,20 @@ impl EngineHandle {
                 self.set_address_watch(&addresses);
                 Ok(())
             }
+            Command::ConnectLink { address } => self.connect_link(&address).map(|_| ()),
+            Command::KickLinkReceiver { ip, port } => self.kick_link_receiver(ip, port).map(|_| ()),
+            Command::SetLinkLabels { labels, device_key } => {
+                self.set_link_labels(device_key.as_deref(), &labels);
+                Ok(())
+            }
+            Command::SetLinkName { name } => {
+                self.set_link_name(&name);
+                Ok(())
+            }
+            Command::SetLinkSend { enabled } => {
+                self.set_link_send(enabled);
+                Ok(())
+            }
         }
     }
 
@@ -601,6 +1375,9 @@ impl EngineHandle {
     /// 전체 상태 스냅샷.
     pub fn snapshot(&self) -> Snapshot {
         let inner = &self.inner;
+        // 제어에 쓰는 값(출처·역할·활성 장비·매핑·받기 출처 줄)을 명령과 같은 잠금 안에서 함께 읽는다. 명령이 그
+        // 사이에 끼어들어 서로 다른 시점의 값(예: 장비 A의 매핑과 장비 B의 대상)이 한 스냅샷에 섞이지 않게 한다.
+        let _command = lock(&inner.command_lock);
         let now = Instant::now();
         let clock = inner.clock;
 
@@ -632,10 +1409,15 @@ impl EngineHandle {
         let signals = lock(&inner.signal.inner).clone();
         let server = {
             let s = lock(&inner.server.inner).clone();
+            // 게시된 상태를 먼저 읽고 요청을 나중에 읽는다: 그 사이 무엇이 바뀌어도 '전환 중'으로 보일 뿐
+            // 끝난 전환을 옛 값으로 보이지 않는다.
+            let requested = *inner.bind_tx.borrow();
             ServerStatus {
                 socket: s.socket,
                 bind_ip: s.bind_ip,
                 port: s.port,
+                requested_bind_ip: requested.ip,
+                bind_pending: requested.generation != s.generation,
                 max_clients: inner.max_clients,
                 clients: s
                     .clients
@@ -763,6 +1545,41 @@ impl EngineHandle {
                     unchecked_reason: unchecked.1,
                 }
             },
+            link: {
+                let identity = &inner.link_identity;
+                let l = lock(&inner.link.inner);
+                LinkStatus {
+                    send_enabled: inner.link_send.load(Ordering::Relaxed),
+                    socket: l.socket.clone(),
+                    port: l.port,
+                    name: l.name.clone(),
+                    node_id: identity.node_hex(),
+                    app_version: identity.app_version.clone(),
+                    proto_version: identity.proto,
+                    min_peer_proto: identity.min_proto,
+                    receivers: link::receiver_views(
+                        &l.receivers,
+                        &identity.app_version,
+                        clock,
+                        now,
+                    ),
+                    refusals: link::refusal_views(&l.refusals, clock),
+                    departed: link::departed_views(&l.departed, clock),
+                    previous: {
+                        // 마지막으로 연결됐던 출처가 지금 출처와 다를 때만(새 출처가 거절되면 다시 연결 버튼).
+                        let current = inner.current_source();
+                        lock(&inner.last_connected)
+                            .clone()
+                            .filter(|(source, _)| *source != current)
+                            .map(|(source, label)| crate::model::PreviousSource { source, label })
+                    },
+                    kicks: link::kick_views(&l.kicks, clock),
+                    source: l
+                        .source
+                        .as_ref()
+                        .map(|row| link::source_view(row, clock, now)),
+                }
+            },
         }
     }
 }
@@ -805,9 +1622,12 @@ impl Engine {
         } else {
             None
         };
-        let (config, startup_warning) = match &data_dir {
-            Some(dir) => config::load(dir),
-            None => (Config::default(), None),
+        let (mut config, startup_warning, save_blocked) = match &data_dir {
+            Some(dir) => {
+                let loaded = config::load_checked(dir);
+                (loaded.config, loaded.warning, loaded.save_blocked)
+            }
+            None => (Config::default(), None, false),
         };
         if let Some(warning) = &startup_warning {
             warn!(%warning, "설정 읽기 경고");
@@ -832,6 +1652,58 @@ impl Engine {
             origin: config.atem_target.map(|_| TargetOrigin::Manual),
             generation: 0,
         };
+        // 한 번에 한 출처만. 둘 다 저장돼 있으면(손으로 고친 파일 등) ATEM을 따른다.
+        // 시뮬레이터 모드처럼 받기 주소가 제한돼 있으면, 저장된 출처도 같은 제한을 지킬 때만 되살린다.
+        // 저장값도 사용자가 넣은 값과 같은 주소·포트 검증(LinkTarget::validate)을 거친다. 9910(ATEM·탈리
+        // 포트)이나 한 PC 주소가 아닌 값은 되살리지 않는다.
+        let restored_source = config
+            .link_source
+            .filter(|_| config.atem_target.is_none())
+            .filter(|source| match source.validate() {
+                Ok(()) => true,
+                Err(message) => {
+                    warn!(?source, %message, "저장된 받기 출처를 쓸 수 없어 되살리지 않음");
+                    false
+                }
+            })
+            .filter(|source| {
+                let allowed = options
+                    .link_target_allowed
+                    .as_ref()
+                    .is_none_or(|allowed| allowed(source.ip));
+                if !allowed {
+                    warn!(ip = %source.ip, "저장된 받기 출처가 이 실행에서 허락되지 않아 되살리지 않음");
+                }
+                allowed
+            });
+        let link_spec = LinkSpec {
+            target: restored_source,
+            generation: 0,
+            stopped: restored_source.and(config.link_stopped),
+            retry_token: 0,
+        };
+        let link_send_enabled = options.link_send.unwrap_or(config.link_send);
+        if link_spec.target.is_some() {
+            mixer.set_from_link(true, 0);
+        }
+        // 설치 식별 번호: 처음 실행 때 만들어 저장한다(같은 PC의 재시작을 상대가 알아본다).
+        let new_install = config.install_id.is_none();
+        let install_id = *config.install_id.get_or_insert_with(link::random_node);
+        let link_kicked = config.link_kicked.clone();
+        let (link_tx, link_rx) = watch::channel(link_spec);
+        let link_identity = LinkIdentity {
+            node: link::random_node(),
+            install: install_id,
+            proto: options.link_proto_version,
+            min_proto: options.link_min_peer_proto,
+            app_version: options.link_app_version.clone(),
+        };
+        let link_name = options
+            .link_name
+            .clone()
+            .map(|n| n.trim().chars().take(40).collect::<String>())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(link::default_pc_name);
         let (target_tx, target_rx) = watch::channel(target_spec);
         let (bind_tx, bind_rx) = watch::channel(bind_spec);
         let (save_tx, save_rx) = mpsc::unbounded_channel();
@@ -847,7 +1719,13 @@ impl Engine {
             mixer: mixer.clone(),
             atem: Arc::new(AtemShared::new()),
             server: Arc::new(ServerShared::new(bind_spec)),
-            discovery: Arc::new(DiscoveryShared::new(discovery_note)),
+            discovery: Arc::new({
+                let shared = DiscoveryShared::new(discovery_note);
+                if !options.discovery && !options.discovery_seed.is_empty() {
+                    lock(&shared.inner).candidates = options.discovery_seed.clone();
+                }
+                shared
+            }),
             net: Arc::new(NetShared::default()),
             signal: Arc::new(SignalShared::default()),
             address_watch: Arc::new(WatchShared::default()),
@@ -856,19 +1734,35 @@ impl Engine {
             address_watch_interval: options.address_watch_interval,
             target_tx,
             bind_tx,
+            link: Arc::new(LinkShared::new(link_name, options.link_port.unwrap_or(0))),
+            link_tx,
+            link_identity: link_identity.clone(),
+            link_enabled: options.link_port.is_some(),
+            link_send: AtomicBool::new(link_send_enabled),
+            link_guard: options.link_target_allowed.clone(),
+            last_connected: Mutex::new(None),
             events: events.clone(),
             save_tx,
             auto_suppressed: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             command_lock: Mutex::new(()),
             save_lock: Mutex::new(()),
+            save_blocked,
             max_clients: options.max_tally_clients,
             settle: options.timings.discovery_settle,
         });
 
+        if new_install {
+            // 처음 만든 설치 식별 번호를 바로 저장해 둔다.
+            inner.request_save();
+        }
         let on_identified: atem_client::IdentifiedFn = {
             let inner = inner.clone();
             Arc::new(move |name: &str, target: AtemTarget| inner.identified(name, target))
+        };
+        let on_connected: atem_client::ConnectedFn = {
+            let inner = inner.clone();
+            Arc::new(move |target: AtemTarget| inner.atem_connected(target))
         };
         // 신호 세기 읽기와 주소 감시는 중계와 무관한 보조 태스크다. 죽어도 중계에는 영향이 없다.
         if let Some(port) = options.tally_probe_port {
@@ -884,7 +1778,12 @@ impl Engine {
                 locks: options.tally_locks.clone(),
             }));
         }
+        let link_peers: addrwatch::SkipFn = {
+            let link = inner.link.clone();
+            Arc::new(move || link.peer_ips())
+        };
         runtime.spawn(addrwatch::run(WatchCtx {
+            skip: link_peers,
             shared: inner.address_watch.clone(),
             server: inner.server.clone(),
             net: inner.net.clone(),
@@ -903,13 +1802,85 @@ impl Engine {
         }));
         let client_ctx = ClientCtx {
             shared: inner.atem.clone(),
-            mixer,
+            mixer: mixer.clone(),
             events: events.clone(),
             timings: options.timings.clone(),
             on_identified,
+            on_connected,
         };
         spawn_supervised(&runtime, "atem-client", move || {
             atem_client::run(client_ctx.clone(), target_rx.clone())
+        });
+        if let Some(port) = options.link_port {
+            let state: Arc<
+                dyn Fn() -> (link::server::SenderMeta, crate::mixer::Frame) + Send + Sync,
+            > = {
+                let inner = inner.clone();
+                Arc::new(move || inner.sender_state())
+            };
+            let link_server = link::server::ServerCtx {
+                shared: inner.link.clone(),
+                identity: link_identity.clone(),
+                port,
+                frame_rx: frame_rx.clone(),
+                events: events.clone(),
+                timings: options.timings.clone(),
+                state,
+                kicked: link_kicked,
+                on_kicked: {
+                    let weak = Arc::downgrade(&inner);
+                    Arc::new(move |kicked| {
+                        if let Some(inner) = weak.upgrade() {
+                            lock(&inner.config).link_kicked = kicked;
+                            inner.request_save();
+                        }
+                    })
+                },
+            };
+            spawn_supervised(&runtime, "link-server", move || {
+                link::server::run(link_server.clone())
+            });
+        }
+        let link_client = link::client::ClientCtx {
+            shared: inner.link.clone(),
+            identity: link_identity,
+            mixer: mixer.clone(),
+            events: events.clone(),
+            timings: options.timings.clone(),
+            net: inner.net.clone(),
+            known_atem: {
+                let inner = inner.clone();
+                Arc::new(move |ip| inner.known_atem(ip))
+            },
+            foreign: Arc::new(options.link_foreign_addrs.clone()),
+            on_event: {
+                // 받는 쪽 태스크가 엔진을 붙잡아 두지 않게 약한 참조로 넘긴다.
+                let weak = Arc::downgrade(&inner);
+                Arc::new(move |event| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.link_event(event);
+                    }
+                })
+            },
+            report: {
+                let inner = inner.clone();
+                Arc::new(move || inner.link_report())
+            },
+            own: {
+                let inner = inner.clone();
+                Arc::new(move || {
+                    let link = lock(&inner.link.inner);
+                    let port = if link.socket == crate::model::ServerState::Listening {
+                        link.port
+                    } else {
+                        0
+                    };
+                    (port, link.name.clone())
+                })
+            },
+        };
+        spawn_supervised(&runtime, "link-client", move || {
+            link::client::run(link_client.clone(), link_rx.clone())
         });
         let server_ctx = ServerCtx {
             shared: inner.server.clone(),
@@ -984,6 +1955,7 @@ impl Engine {
             let _command = lock(&inner.command_lock);
             inner.shutting_down.store(true, Ordering::SeqCst);
             inner.set_target(None, None);
+            inner.set_link(None, None, 0);
         }
         std::thread::sleep(Duration::from_millis(200));
         if let Err(e) = inner.save_blocking() {
@@ -1030,6 +2002,7 @@ mod tests {
             discovery: false,
             netwatch: false,
             tally_probe_port: None,
+            link_port: Some(0),
             ..EngineOptions::default()
         };
         options.timings.discovery_settle = Duration::ZERO;
@@ -1096,6 +2069,566 @@ mod tests {
         assert_eq!(handle.connect("192.0.2.10"), Err(EngineError::ShuttingDown));
         assert_eq!(inner.target_tx.borrow().target, None);
         assert!(handle.tally().iter().all(|flag| *flag == 0));
+    }
+
+    #[test]
+    fn r12_05_atem_address_with_port_9910_points_to_the_direct_atem_connection() {
+        // 9910은 계속 거부한다. 그 주소가 이 PC가 아는 ATEM이면 메인의 'IP 주소로 직접 연결'로, 모르는 주소면
+        // ATEM이면 직접 연결·보내는 PC면 그 PC의 연동 주소를 넣으라고 구분해 안내한다.
+        let engine = Engine::start(options()).unwrap();
+        let inner = engine.handle.inner.clone();
+        lock(&inner.config).remember_atem(
+            Ipv4Addr::new(192, 0, 2, 40),
+            "ATEM Television Studio HD8 ISO",
+        );
+        match engine.connect_link("192.0.2.40:9910") {
+            Err(EngineError::LinkLooksLikeAtem { name, ip }) => {
+                assert_eq!(name, "ATEM Television Studio HD8 ISO");
+                assert_eq!(ip, "192.0.2.40");
+            }
+            other => unreachable!("{other:?}"),
+        }
+        let text = engine
+            .connect_link("192.0.2.40:9910")
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("IP 주소로 직접 연결"), "{text}");
+        let unknown = engine
+            .connect_link("192.0.2.41:9910")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown.contains("IP 주소로 직접 연결") && unknown.contains("PC 두 대 연결"),
+            "{unknown}"
+        );
+        assert!(!inner.receiving());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn link_refuses_a_discovered_atem_and_blocks_auto_connect() {
+        let engine = Engine::start(options()).unwrap();
+        let inner = engine.handle.inner.clone();
+        let atem = add_candidate(&inner, Ipv4Addr::new(192, 0, 2, 10));
+        // 검색된 ATEM의 주소를 "다른 TallyBridge에서 받기"에 넣으면 바로 안내한다.
+        match engine.connect_link("192.0.2.10") {
+            Err(EngineError::LinkLooksLikeAtem { name, ip }) => {
+                assert_eq!(name, "ATEM Mini Pro");
+                assert_eq!(ip, "192.0.2.10");
+            }
+            other => unreachable!("{other:?}"),
+        }
+        assert!(!inner.receiving());
+        // 받는 PC가 보내는 쪽에 "이 PC 네트워크에 ATEM이 보인다"(방향 반대 단서)를 알린다.
+        assert!(inner.link_report().sees_atem);
+        assert!(inner.sender_meta().sees_atem);
+
+        // 받는 중에는 후보가 하나여도 ATEM에 저절로 붙지 않는다(한 번에 한 출처).
+        engine.connect_link("198.51.100.7").unwrap();
+        assert!(inner.receiving());
+        inner.auto_connect_tick();
+        assert_eq!(inner.target_tx.borrow().target, None);
+        assert_eq!(
+            engine.set_mapping_entry(1, 2),
+            Err(EngineError::MappingLocked)
+        );
+        // ATEM에 직접 붙으면 받기는 끝난다.
+        engine.connect_target(atem).unwrap();
+        assert!(!inner.receiving());
+        assert_eq!(lock(&inner.config).link_source, None);
+    }
+
+    #[test]
+    fn link_source_is_saved_and_exclusive_with_atem() {
+        let engine = Engine::start(options()).unwrap();
+        let inner = engine.handle.inner.clone();
+        engine.connect("192.0.2.20").unwrap();
+        let target = engine.connect_link("100.100.1.2").unwrap();
+        {
+            let config = lock(&inner.config);
+            assert_eq!(config.link_source, Some(target));
+            assert_eq!(config.atem_target, None);
+        }
+        assert_eq!(inner.target_tx.borrow().target, None);
+        engine.disconnect();
+        let config = lock(&inner.config);
+        assert_eq!(config.link_source, None);
+        assert_eq!(config.atem_target, None);
+    }
+
+    #[test]
+    fn stop_by_sender_and_target_guard_survive_restart() {
+        use crate::model::{LinkProblem, LinkProblemCode};
+        let dir = std::env::temp_dir().join(format!(
+            "tallybridge-link-restart-{}-{}",
+            std::process::id(),
+            unix_ms_now()
+        ));
+        let persistent = || EngineOptions {
+            persist: true,
+            data_dir: Some(dir.clone()),
+            ..options()
+        };
+        {
+            let engine = Engine::start(persistent()).unwrap();
+            let inner = engine.handle.inner.clone();
+            engine.connect_link("198.51.100.9").unwrap();
+            let generation = inner.link_tx.borrow().generation;
+            inner.link_event(link::client::ClientEvent::Connected { generation });
+            inner.link_event(link::client::ClientEvent::Stopped {
+                generation,
+                problem: LinkProblem::new(LinkProblemCode::Kicked),
+            });
+            engine.shutdown();
+        }
+        {
+            // 보내는 쪽이 끊은 출처는 재시작해도 멈춘 채로 시작한다(다시 받기를 눌러야 붙는다).
+            let engine = Engine::start(persistent()).unwrap();
+            let spec = *engine.handle.inner.link_tx.borrow();
+            assert!(spec.target.is_some());
+            assert_eq!(spec.stopped, Some(LinkProblemCode::Kicked));
+            // 다시 받기를 누르면 멈춤이 풀린다.
+            engine.connect_link("198.51.100.9").unwrap();
+            assert_eq!(engine.handle.inner.link_tx.borrow().stopped, None);
+            assert_eq!(lock(&engine.handle.inner.config).link_stopped, None);
+            engine.shutdown();
+        }
+        {
+            // 시뮬레이터처럼 받기 주소를 이 PC로 제한하면 저장된 바깥 주소는 되살리지 않고, 새로 넣어도 거절한다.
+            let guarded = EngineOptions {
+                link_target_allowed: Some(Arc::new(|ip: Ipv4Addr| ip.is_loopback())),
+                ..persistent()
+            };
+            let engine = Engine::start(guarded).unwrap();
+            assert_eq!(engine.handle.inner.link_tx.borrow().target, None);
+            assert!(matches!(
+                engine.connect_link("198.51.100.9"),
+                Err(EngineError::LinkTargetNotAllowed(_))
+            ));
+            assert!(engine.connect_link("127.0.0.1:39999").is_ok());
+            engine.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "tallybridge-{tag}-{}-{}",
+            std::process::id(),
+            unix_ms_now()
+        ))
+    }
+
+    #[test]
+    fn saved_source_on_the_atem_port_is_not_restored() {
+        // 수동 입력과 같은 검증: 손으로 고친 설정 파일에 9910(ATEM·탈리 포트)이 들어 있어도 되살리지 않는다.
+        let dir = temp_dir("link-9910");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (port, restored) in [(atem_proto::ATEM_PORT, false), (0, false), (9911, true)] {
+            let config = Config {
+                link_source: Some(LinkTarget {
+                    ip: Ipv4Addr::new(192, 0, 2, 44),
+                    port,
+                }),
+                ..Config::default()
+            };
+            config::save_atomic(&dir, &config).unwrap();
+            let engine = Engine::start(EngineOptions {
+                persist: true,
+                data_dir: Some(dir.clone()),
+                ..options()
+            })
+            .unwrap();
+            assert_eq!(
+                engine.handle.inner.link_tx.borrow().target.is_some(),
+                restored,
+                "포트 {port}"
+            );
+            assert_eq!(engine.handle.inner.link_tx.borrow().retry_token, 0);
+            engine.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r15_01_the_engine_decides_a_kept_source_and_a_corrected_choice_reaches_it() {
+        // 같은 출처 중복 판정은 엔진(명령 잠금 안)이 하고 결과를 돌려준다. A를 받는 중 B → A로 바로잡으면 A가 그대로 간다.
+        let engine = Engine::start(options()).unwrap();
+        let inner = engine.handle.inner.clone();
+        let first = engine.connect_link_detailed("198.51.100.70").unwrap();
+        assert!(!first.kept);
+        let a = inner.link_tx.borrow().generation;
+        inner.link_event(link::client::ClientEvent::Connected { generation: a });
+        let started = Instant::now();
+        while lock(&inner.link.inner).source.is_none() && started.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(row) = lock(&inner.link.inner).source.as_mut() {
+            row.state = crate::model::LinkState::Connected;
+        }
+        let again = engine.connect_link_detailed("198.51.100.70").unwrap();
+        assert!(again.kept, "받는 중인 같은 출처는 그대로");
+        assert_eq!(again.state, Some(crate::model::LinkState::Connected));
+        let b = engine.connect_link_detailed("198.51.100.71").unwrap();
+        assert!(!b.kept);
+        let back = engine.connect_link_detailed("198.51.100.70").unwrap();
+        assert!(!back.kept, "B로 바꾼 뒤 A로 바로잡으면 새로 A를 요청한다");
+        assert_eq!(
+            inner.link_tx.borrow().target.unwrap().ip,
+            Ipv4Addr::new(198, 51, 100, 70)
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn r19_a_refused_new_source_is_not_reverted_and_the_previous_one_is_offered() {
+        use crate::model::SourceRef;
+        // 저절로 되돌리지 않는다: 새 출처가 거절돼도 그 출처에 머물고, 마지막으로 연결됐던 출처를 '이전 출처로 다시
+        // 연결'에 보인다(사용자가 눌러야 연결).
+        let engine = Engine::start(options()).unwrap();
+        let inner = engine.handle.inner.clone();
+        let atem = engine.connect("192.0.2.150").unwrap();
+        inner.identified("ATEM Television Studio HD8 ISO", atem);
+        inner.atem_connected(atem);
+        engine.connect_link("198.51.100.151").unwrap();
+        assert_eq!(inner.target_tx.borrow().target, None);
+        assert_eq!(
+            inner.link_tx.borrow().target.unwrap().ip,
+            Ipv4Addr::new(198, 51, 100, 151)
+        );
+        let previous = engine.snapshot().link.previous.unwrap();
+        assert_eq!(
+            previous.source,
+            SourceRef::Atem {
+                ip: atem.ip,
+                port: atem.port
+            }
+        );
+        assert!(previous.label.contains("192.0.2.150"));
+        // 저장된 출처는 마지막 사용자 선택 하나뿐이다.
+        {
+            let config = lock(&inner.config);
+            assert_eq!(
+                config.link_source.unwrap().ip,
+                Ipv4Addr::new(198, 51, 100, 151)
+            );
+            assert_eq!(config.atem_target, None);
+        }
+        engine.shutdown();
+    }
+
+    #[test]
+    fn b7_own_lan_address_with_the_link_port_is_refused() {
+        // B7: 루프백만이 아니라 이 PC의 랜 주소(주소 감시가 아는 주소)와 연동 포트를 넣어도 거부한다. 거부는 받기를
+        // 시작하기 전이라 아무 데도 보내지 않는다.
+        let engine = Engine::start(options()).unwrap();
+        let handle = engine.handle();
+        let port = (0..300)
+            .find_map(|_| {
+                let link = lock(&handle.inner.link.inner);
+                if link.socket == crate::model::ServerState::Listening && link.port != 0 {
+                    Some(link.port)
+                } else {
+                    drop(link);
+                    std::thread::sleep(Duration::from_millis(10));
+                    None
+                }
+            })
+            .unwrap_or(0);
+        assert_ne!(port, 0, "연동 포트가 열린다");
+        lock(&handle.inner.net.inner).addrs = vec![crate::model::LocalAddr {
+            name: "en0".into(),
+            ip: Ipv4Addr::new(192, 0, 2, 10),
+            prefix_len: 24,
+            link_local: false,
+        }];
+        assert_eq!(
+            handle
+                .connect_link(&format!("192.0.2.10:{port}"))
+                .map(|_| ()),
+            Err(EngineError::LinkSelfAddress("192.0.2.10".into()))
+        );
+        assert!(
+            engine.snapshot().link.source.is_none(),
+            "받기를 시작하지 않는다"
+        );
+        engine.shutdown();
+    }
+
+    #[test]
+    fn r20_03_kick_without_a_link_server_fails_at_once() {
+        // 연동 서버를 띄우지 않은 구성: 끊기를 큐에 넣으면 처리할 태스크가 없어 화면이 영영 '끊는 중'으로 남는다.
+        // 맡기지 않고 바로 오류를 돌려준다(앱 경로와 공개 경로 모두).
+        let engine = Engine::start(EngineOptions {
+            link_port: None,
+            ..options()
+        })
+        .unwrap();
+        let handle = engine.handle();
+        assert!(matches!(
+            handle.apply(crate::model::Control::KickReceiver {
+                ip: Ipv4Addr::LOCALHOST,
+                port: 9911,
+                install: "0000000000000007".into(),
+            }),
+            Err(EngineError::UnknownLinkReceiver(_))
+        ));
+        assert!(matches!(
+            handle.kick_link_receiver(Ipv4Addr::LOCALHOST, 9911),
+            Err(EngineError::UnknownLinkReceiver(_))
+        ));
+        assert!(lock(&handle.inner.link.cmds).is_empty(), "큐에 넣지 않는다");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn r19_confirmed_commands_run_only_if_the_target_is_unchanged() {
+        use crate::model::{Control, ControlOutcome, Mode, SourceRef};
+        let engine = Engine::start(options()).unwrap();
+        let inner = engine.handle.inner.clone();
+        let a = engine.connect("192.0.2.160").unwrap();
+        inner.identified("ATEM Television Studio HD8 ISO", a);
+        let at_a = SourceRef::Atem {
+            ip: a.ip,
+            port: a.port,
+        };
+        // 출처 바꾸기: 확인창이 본 출처가 지금과 다르면 거절, 같으면 바꾼다.
+        assert!(matches!(
+            engine.apply(Control::ConnectLink {
+                address: "198.51.100.161".into(),
+                from: SourceRef::None
+            }),
+            Err(EngineError::StaleConfirm)
+        ));
+        assert_eq!(inner.target_tx.borrow().target, Some(a), "ATEM은 그대로");
+        assert!(matches!(
+            engine.apply(Control::ConnectLink {
+                address: "198.51.100.161".into(),
+                from: at_a
+            }),
+            Ok(ControlOutcome::Link { .. })
+        ));
+        // 끊기: 확인창을 연 뒤 출처가 바뀌었으면 끊지 않는다.
+        assert!(matches!(
+            engine.apply(Control::Disconnect { from: at_a }),
+            Err(EngineError::StaleConfirm)
+        ));
+        assert!(inner.receiving());
+        // 송출 기준: 확인창이 본 역할(직접 운용)과 지금(받는 중)이 다르면 실행하지 않는다.
+        let mode = inner.mixer.mode();
+        assert!(matches!(
+            engine.apply(Control::SetMode {
+                mode: Mode::Me1,
+                receiving: false
+            }),
+            Err(EngineError::StaleConfirm)
+        ));
+        assert_eq!(inner.mixer.mode(), mode);
+        // 매핑 1:1: 확인창이 본 장비 A가 아니라 다른 장비 B가 활성이면 B의 매핑을 바꾸지 않는다.
+        let link = SourceRef::Link {
+            ip: Ipv4Addr::new(198, 51, 100, 161),
+            port: crate::defaults::LINK_PORT,
+        };
+        let b = match engine
+            .apply(Control::ConnectAtem {
+                address: "192.0.2.161".into(),
+                from: link,
+            })
+            .unwrap()
+        {
+            ControlOutcome::Atem { target } => target,
+            other => unreachable!("{other:?}"),
+        };
+        inner.identified("ATEM Television Studio HD8 ISO", b);
+        engine.set_mapping_entry(1, 2).unwrap();
+        let before = inner.mixer.table();
+        let key_a = profile_key("ATEM Television Studio HD8 ISO", a.ip);
+        assert!(matches!(
+            engine.apply(Control::ResetMapping { device: key_a }),
+            Err(EngineError::StaleConfirm)
+        ));
+        assert_eq!(inner.mixer.table(), before);
+        let key_b = profile_key("ATEM Television Studio HD8 ISO", b.ip);
+        engine
+            .apply(Control::ResetMapping { device: key_b })
+            .unwrap();
+        assert_eq!(inner.mixer.table()[0], 1);
+        // 받을 네트워크: 확인창이 본 지금 값과 다르면 거절.
+        assert!(matches!(
+            engine.apply(Control::SetBind {
+                ip: Ipv4Addr::LOCALHOST,
+                from: Ipv4Addr::new(10, 0, 0, 1)
+            }),
+            Err(EngineError::StaleConfirm)
+        ));
+        engine.shutdown();
+    }
+
+    #[test]
+    fn r14_01_resubmitting_the_connected_source_keeps_the_session_and_lights() {
+        // 정상으로 받는 중(방송 중)에 같은 출처 주소를 다시 제출해도 새 세션을 만들지 않고 켜진 불을 끄지 않는다.
+        let engine = Engine::start(options()).unwrap();
+        let inner = engine.handle.inner.clone();
+        engine.connect_link("198.51.100.50").unwrap();
+        let a = inner.link_tx.borrow().generation;
+        inner.link_event(link::client::ClientEvent::Connected { generation: a });
+        // 받는 쪽 작업이 출처 줄을 만들 때까지 기다린 뒤 '받는 중'으로 둔다.
+        let started = Instant::now();
+        while lock(&inner.link.inner).source.is_none() && started.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if let Some(row) = lock(&inner.link.inner).source.as_mut() {
+            row.state = crate::model::LinkState::Connected;
+        }
+        let mut frame = [0u8; TALLY_SLOTS];
+        frame[0] = 1;
+        frame[1] = 2;
+        inner.mixer.set_link_frame(a, Some(frame));
+        assert_eq!(inner.mixer.frame()[..2], [1, 2]);
+        engine.connect_link("198.51.100.50").unwrap();
+        engine.connect_link("198.51.100.50:9911").unwrap();
+        assert_eq!(
+            inner.link_tx.borrow().generation,
+            a,
+            "새 세션을 만들지 않는다"
+        );
+        assert_eq!(inner.mixer.frame()[..2], [1, 2], "방송 중 불을 끄지 않는다");
+        // 멈춘(보내는 쪽이 끊은) 상태에서 누르는 다시 받기는 새 세션이다.
+        if let Some(row) = lock(&inner.link.inner).source.as_mut() {
+            row.state = crate::model::LinkState::Stopped;
+        }
+        engine.connect_link("198.51.100.50").unwrap();
+        assert_ne!(inner.link_tx.borrow().generation, a);
+        engine.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r4_02_unreadable_settings_are_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("link-unreadable");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = Config {
+            atem_target: Some(AtemTarget {
+                ip: Ipv4Addr::new(192, 168, 10, 240),
+                port: atem_proto::ATEM_PORT,
+            }),
+            ..Config::default()
+        };
+        config::save_atomic(&dir, &config).unwrap();
+        let path = dir.join("settings.json");
+        let original = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            // 관리자 권한 등으로 읽기 권한을 막을 수 없는 환경.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let engine = Engine::start(EngineOptions {
+            persist: true,
+            data_dir: Some(dir.clone()),
+            ..options()
+        })
+        .unwrap();
+        let warning = engine.startup_warning().unwrap_or_default().to_string();
+        engine.set_link_send(true);
+        std::thread::sleep(Duration::from_millis(300));
+        engine.shutdown();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let after = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, original, "읽지 못한 설정 파일을 덮어쓰면 안 된다");
+        assert!(warning.contains("저장하지 않습니다"), "{warning}");
+    }
+
+    #[test]
+    fn r4_05_names_of_another_device_are_not_sent() {
+        // 보내는 PC가 장비를 바꾼 직후, 앱이 넘긴 이름이 아직 예전 장비의 것이면 보내지 않고 "확인 중"으로 알린다.
+        let engine = Engine::start(options()).unwrap();
+        let inner = engine.handle.inner.clone();
+        let names: BTreeMap<u8, String> = [(1u8, "설교단".to_string())].into_iter().collect();
+        engine.set_link_labels(Some("ATEM Mini@192.0.2.1"), &names);
+        let meta = inner.sender_meta();
+        assert!(meta.names_pending, "지금 장비(없음)와 다른 장비의 이름");
+        assert!(meta.aliases.is_empty());
+        engine.set_link_labels(None, &names);
+        let meta = inner.sender_meta();
+        assert!(!meta.names_pending);
+        assert_eq!(meta.aliases, vec![(1, "설교단".to_string())]);
+    }
+
+    #[test]
+    fn install_id_is_made_once_and_kept() {
+        let dir = temp_dir("link-install");
+        let persistent = || EngineOptions {
+            persist: true,
+            data_dir: Some(dir.clone()),
+            ..options()
+        };
+        let first = {
+            let engine = Engine::start(persistent()).unwrap();
+            let id = engine.handle.inner.link_identity.install;
+            engine.shutdown();
+            id
+        };
+        let engine = Engine::start(persistent()).unwrap();
+        assert_eq!(engine.handle.inner.link_identity.install, first);
+        assert_ne!(
+            engine.handle.inner.link_identity.node, first,
+            "실행 번호는 따로 정한다"
+        );
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sending_is_off_by_default_and_saved() {
+        let engine = Engine::start(options()).unwrap();
+        engine.handle.inner.link.record_refusal(link::RefusalRow {
+            ip: Ipv4Addr::LOCALHOST,
+            name: Some("비전홀".into()),
+            code: crate::model::LinkProblemCode::SendDisabled,
+            peer_version: None,
+            at: Instant::now(),
+            count: 1,
+            peer_proto: None,
+            install: Some(7),
+        });
+        assert!(!engine.snapshot().link.send_enabled);
+        assert_eq!(engine.snapshot().link.refusals.len(), 1);
+        assert!(!engine.handle.inner.sender_meta().send_enabled);
+        engine.set_link_send(true);
+        assert!(engine.snapshot().link.send_enabled);
+        assert_eq!(
+            engine.snapshot().link.refusals.len(),
+            1,
+            "켜도 '꺼짐' 거절 기록은 그 PC가 붙거나 만료될 때까지 남긴다(R14-03)"
+        );
+        engine.handle.inner.link.forget_refusals(8);
+        assert_eq!(
+            engine.snapshot().link.refusals.len(),
+            1,
+            "다른 PC가 붙어도 남는다"
+        );
+        engine.handle.inner.link.forget_refusals(7);
+        assert!(
+            engine.snapshot().link.refusals.is_empty(),
+            "그 PC(설치 번호)가 붙으면 지운다"
+        );
+        assert!(lock(&engine.handle.inner.config).link_send);
+        // 받는 PC가 응답 없이 사라진 기록은 보내기를 끄면 지운다(일부러 멈춘 것).
+        engine.handle.inner.link.record_departed(link::DepartedRow {
+            ip: Ipv4Addr::LOCALHOST,
+            name: "비전홀".into(),
+            install: 9,
+            at: Instant::now(),
+        });
+        assert_eq!(engine.snapshot().link.departed.len(), 1);
+        engine.set_link_send(false);
+        assert!(engine.snapshot().link.departed.is_empty());
     }
 
     #[test]

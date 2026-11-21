@@ -1990,3 +1990,151 @@ async fn relink_revert_restores_an_original_relay_in_another_subnet() {
     expected.atem = [10, 0, 0, 10];
     assert_eq!(world.tally(1).lock().device, expected);
 }
+
+// ───────────────────────── 보내기 직전 목적지 재확인(R8-02) ─────────────────────────
+
+#[tokio::test]
+async fn destination_guard_is_checked_after_the_tally_lock_before_the_post() {
+    // 탈리에 넣을 중계 PC 주소가 보내기 직전(그 탈리의 잠금을 얻은 뒤, POST 바로 앞)에도 유효한지 앱이 다시
+    // 확인할 수 있어야 한다. 잠금을 기다리는 동안 주소가 무효가 되면 아무것도 보내지 않는다.
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let tally = FakeTally::start(Device::vision_hall(1)).await;
+    let mut routes = HashMap::new();
+    routes.insert(old_ip(1), tally.port);
+    routes.insert(new_ip(1), tally.port);
+    let locks = tallybridge_tally_lock::TallyLocks::new();
+    let http = TallyHttp::with_routes_and_locks(fast_http(), routes, locks.clone());
+    let dir = std::env::temp_dir().join(format!(
+        "tallybridge-tally-config-guard-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let valid = Arc::new(AtomicBool::new(true));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let guard: tallybridge_tally_config::DestinationGuard = {
+        let valid = valid.clone();
+        let calls = calls.clone();
+        Arc::new(move |kind, tally_ip, relay_ip| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(kind, PlanKind::Move);
+            assert_eq!(tally_ip, old_ip(1));
+            assert_eq!(relay_ip, rack_profile().relay_ip);
+            if valid.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("중계 PC 주소가 지금 이 PC에 없습니다".to_string())
+            }
+        })
+    };
+    let mover = Mover::new(
+        http,
+        BackupStore::new(dir.join("backups"), BackupPasswordPolicy::Omit),
+        MoverOptions::default(),
+    )
+    .with_destination_guard(guard);
+    let target = [MoveTarget {
+        address: old_ip(1),
+        expected_tally_no: Some(1),
+    }];
+    let plan = mover.prepare_move(&rack_profile(), &target).await;
+    let session = mover.start(plan);
+    // 다른 요청이 그 탈리를 쓰는 중(잠금을 쥠). 그 사이 목적지가 무효가 된다.
+    let held = locks.lock(old_ip(1)).await;
+    let sending = tokio::spawn({
+        let session = session.clone();
+        async move { session.send_trial(0).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    valid.store(false, Ordering::SeqCst);
+    drop(held);
+    let state = sending.await.unwrap().unwrap();
+    assert_eq!(
+        tally.lock().posts.len(),
+        0,
+        "무효가 된 목적지로는 POST하지 않는다"
+    );
+    assert!(calls.load(Ordering::SeqCst) >= 1);
+    match state.status {
+        MoveStatus::Failed {
+            reason: FailureReason::DestinationRejected { detail },
+            request_sent,
+        } => {
+            assert!(!request_sent);
+            assert!(detail.contains("이 PC에 없습니다"));
+        }
+        other => panic!("목적지 거부로 실패해야 한다: {other:?}"),
+    }
+    // 목적지가 다시 유효하면 다시 보낼 수 있다(시험은 실패 뒤 다시 부를 수 있다).
+    valid.store(true, Ordering::SeqCst);
+    let state = session.send_trial(0).await.unwrap();
+    assert!(accepted(&state.status).is_some(), "{:?}", state.status);
+    assert_eq!(tally.lock().posts.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn destination_guard_is_checked_again_after_connect_before_the_first_write() {
+    // 잠금 뒤 검사(빠른 거부)는 통과했지만 TCP 연결을 맺는 사이 목적지가 무효가 됐다(예: 바인딩 변경).
+    // 연결 성공 뒤 첫 쓰기 직전에 다시 확인해 아무것도 보내지 않아야 한다.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let tally = FakeTally::start(Device::vision_hall(1)).await;
+    let mut routes = HashMap::new();
+    routes.insert(old_ip(1), tally.port);
+    routes.insert(new_ip(1), tally.port);
+    let http = TallyHttp::with_loopback_routes(fast_http(), routes);
+    let dir = std::env::temp_dir().join(format!(
+        "tallybridge-tally-config-guard2-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let guard: tallybridge_tally_config::DestinationGuard = {
+        let calls = calls.clone();
+        // 첫 확인(잠금 뒤)은 통과, 그다음 확인부터는 무효.
+        Arc::new(move |_, _, _| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err("연결하는 사이 탈리 접속 주소가 바뀌었습니다".to_string())
+            }
+        })
+    };
+    let mover = Mover::new(
+        http,
+        BackupStore::new(dir.join("backups"), BackupPasswordPolicy::Omit),
+        MoverOptions::default(),
+    )
+    .with_destination_guard(guard);
+    let target = [MoveTarget {
+        address: old_ip(1),
+        expected_tally_no: Some(1),
+    }];
+    let plan = mover.prepare_move(&rack_profile(), &target).await;
+    let session = mover.start(plan);
+    let state = session.send_trial(0).await.unwrap();
+    assert_eq!(
+        tally.lock().posts.len(),
+        0,
+        "연결 뒤 무효가 된 목적지로는 쓰지 않는다"
+    );
+    assert!(calls.load(Ordering::SeqCst) >= 2, "연결 뒤에도 확인한다");
+    match state.status {
+        MoveStatus::Failed {
+            reason: FailureReason::DestinationRejected { detail },
+            request_sent,
+        } => {
+            assert!(!request_sent);
+            assert!(detail.contains("바뀌었습니다"));
+        }
+        other => panic!("목적지 거부로 실패해야 한다: {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

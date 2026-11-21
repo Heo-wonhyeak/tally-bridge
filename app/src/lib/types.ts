@@ -57,6 +57,10 @@ export interface ServerStatus {
   socket: ServerSocket;
   bind_ip: string;
   port: number;
+  /** 마지막으로 요청한 바인딩(바꾸는 중이면 bind_ip와 다를 수 있다). */
+  requested_bind_ip?: string;
+  /** 바인딩을 바꾸는 중(요청한 바인딩이 아직 적용되지 않음). 이때 socket·bind_ip는 곧 버려질 옛 값이다. */
+  bind_pending?: boolean;
   max_clients: number;
   clients: TallyClient[];
   devices: TallyDevice[];
@@ -93,6 +97,138 @@ export interface AddressConflict {
   since_unix_ms: number;
 }
 
+export type LinkState = "connecting" | "handshaking" | "connected" | "no_answer" | "refused" | "reconnecting" | "stopped";
+
+export type LinkProblemCode =
+  | "self_address"
+  | "looks_like_atem"
+  | "no_answer"
+  | "peer_receiving"
+  | "loop"
+  | "version_incompatible"
+  | "full"
+  | "kicked"
+  | "link_lost"
+  | "peer_no_atem"
+  | "peer_atem_lost"
+  | "peer_has_tallies"
+  | "many_receivers"
+  | "version_mismatch"
+  | "source_now_receiving"
+  | "send_disabled"
+  | "not_tally_bridge";
+
+export interface LinkProblem {
+  code: LinkProblemCode;
+  peer_version: string | null;
+  peer_proto: number | null;
+  product_name: string | null;
+  refused: boolean;
+  not_tailscale: boolean;
+  count: number | null;
+}
+
+export interface LinkTarget {
+  ip: string;
+  port: number;
+}
+
+export interface LinkPeerInfo {
+  name: string;
+  app_version: string;
+  proto_version: number;
+  node_id: string;
+}
+
+export interface LinkSource {
+  target: LinkTarget;
+  state: LinkState;
+  peer: LinkPeerInfo | null;
+  problem: LinkProblem | null;
+  warnings: LinkProblem[];
+  atem_connected: boolean;
+  atem_state: AtemState | null;
+  product_name: string | null;
+  profile_key: string | null;
+  input_count: number | null;
+  mode: Mode | null;
+  table: number[];
+  aliases: Record<string, string>;
+  /** 카메라 이름 확인 중(지금 상태와 같은 판의 이름이 아직 오지 않음). 이때 aliases는 비어 있다. */
+  names_pending: boolean;
+  /** 매핑 전 ATEM 입력별 플래그(입력 1부터, bit0 = PGM, bit1 = PVW). 'ATEM 입력 전체' 카드용. */
+  inputs: number[];
+  sender_tally_count: number;
+  receiver_count: number;
+  last_recv_age_ms: number | null;
+  connected_since_unix_ms: number | null;
+  reconnect_count: number;
+  rtt_ms: number | null;
+}
+
+export interface LinkReceiver {
+  ip: string;
+  port: number;
+  name: string;
+  app_version: string;
+  proto_version: number;
+  version_mismatch: boolean;
+  tally_count: number;
+  tally_numbers: number[];
+  /** 접속했지만 번호를 아직 읽지 못한 탈리 수. */
+  tally_unknown: number;
+  /** 그 PC가 탈리 접속을 한 번이라도 알려 왔는지(거짓이면 탈리 수·번호는 아직 모름). */
+  reported: boolean;
+  sees_atem: boolean;
+  connected_unix_ms: number;
+  last_recv_age_ms: number;
+  resend_count: number;
+  /** 그 PC의 설치 식별 번호(16진수). 거절 기록과 같은 PC인지 이것으로 본다. */
+  install: string;
+}
+
+export interface LinkRefusal {
+  ip: string;
+  name: string | null;
+  code: LinkProblemCode;
+  peer_version: string | null;
+  /** 요청한 PC의 연동 프로토콜 번호(앱 버전을 모를 때도 버전 안내에 쓴다). */
+  peer_proto?: number | null;
+  at_unix_ms: number;
+  /** 마지막 거절 뒤 지난 시간(ms). */
+  age_ms?: number;
+  /** 같은 PC가 같은 이유로 거절된 횟수(1 = 처음 요청). 2 이상이면 그 PC가 다시 요청한 것이다. */
+  count?: number;
+  /** 요청한 PC의 설치 식별 번호(그 PC가 스스로 밝힌 뒤의 거절만). 같은 PC인지 이것으로 본다. */
+  install?: string | null;
+}
+
+export interface LinkDeparted {
+  ip: string;
+  name: string;
+  at_unix_ms: number;
+}
+
+
+export interface LinkStatus {
+  send_enabled: boolean;
+  socket: ServerSocket;
+  port: number;
+  name: string;
+  node_id: string;
+  app_version: string;
+  proto_version: number;
+  min_peer_proto: number;
+  receivers: LinkReceiver[];
+  refusals: LinkRefusal[];
+  departed: LinkDeparted[];
+  /** 마지막으로 연결됐던 출처(지금 출처와 다를 때만). */
+  previous: PreviousSource | null;
+  /** 받는 PC 끊기 결과(최근 1분). */
+  kicks: KickView[];
+  source: LinkSource | null;
+}
+
 export interface Snapshot {
   engine_version: string;
   now_unix_ms: number;
@@ -125,6 +261,7 @@ export interface Snapshot {
     unchecked: string[];
     unchecked_reason: string | null;
   };
+  link: LinkStatus;
 }
 
 export type Theme = "system" | "light" | "dark";
@@ -220,6 +357,8 @@ export interface JobView {
   label: string;
   site_name: string | null;
   busy: boolean;
+  /** 진행 중인 일괄 전송의 실행 번호(멈추기에 쓴다). */
+  rest_run?: number | null;
   trial_index: number | null;
   trial_confirmed: boolean;
   backup_id: string | null;
@@ -355,6 +494,8 @@ export interface ScanRow {
   wifi_connected: boolean | null;
   connected_here: boolean;
   points_here: boolean;
+  /** 이 PC의 주소이긴 하지만 탈리 접속을 받지 않는 주소(Tailscale 등)를 보고 있다. '이 PC로 연결'로 고칠 수 있다. */
+  points_other_local: boolean;
   duplicate: boolean;
   detail: string | null;
 }
@@ -388,4 +529,51 @@ export interface ArrivalView {
   timed_out: boolean;
   /** 수락된 탈리 중 지금 그 탈리의 주소로 이 PC에 접속해 있는 것의 순번. */
   joined: number[];
+}
+
+/** 받기 시작 요청 결과. 같은 출처를 이미 받는 중(또는 확인 중)이면 엔진이 그대로 두고 kept=true. */
+export interface LinkConnectOutcome {
+  target: LinkTarget;
+  kept: boolean;
+  state: string | null;
+}
+
+/** 지금 출처(확인창이 본 출처). 엔진은 확인 시점에 그대로일 때만 실행한다. */
+export type SourceRef = { kind: "none" } | { kind: "atem"; ip: string; port: number } | { kind: "link"; ip: string; port: number };
+
+/** 화면이 보내는 엔진 상태 변경 명령. 확인창을 거치는 명령은 확인창이 가리킨 대상을 함께 싣는다. */
+export type Control =
+  | { op: "connect_atem"; address: string; from: SourceRef }
+  | { op: "connect_link"; address: string; from: SourceRef }
+  | { op: "disconnect"; from: SourceRef }
+  | { op: "set_link_send"; enabled: boolean }
+  | { op: "kick_receiver"; ip: string; port: number; install: string }
+  | { op: "set_mode"; mode: Mode; receiving: boolean }
+  | { op: "set_mapping_entry"; slot: number; input: number; device: string }
+  | { op: "reset_mapping"; device: string }
+  | { op: "set_bind"; ip: string; from: string }
+  | { op: "set_signal_poll"; seconds: number };
+
+export type ControlOutcome =
+  | { kind: "done" }
+  | { kind: "atem"; target: AtemTarget }
+  | { kind: "link"; outcome: LinkConnectOutcome }
+  | { kind: "signal_poll"; seconds: number }
+  | { kind: "kick_requested"; request: number };
+
+/** 마지막으로 실제 연결됐던 출처('이전 출처로 다시 연결'). */
+export interface PreviousSource {
+  source: SourceRef;
+  label: string;
+}
+
+/** 받는 PC 끊기 결과(서버가 확정). */
+export interface KickView {
+  ip: string;
+  port: number;
+  install: string;
+  /** 끊기 요청 번호(kick_requested가 돌려준 값). 화면은 이 번호로 결과를 찾는다. */
+  request: number;
+  result: "kicked" | "gone" | "other";
+  at_unix_ms: number;
 }

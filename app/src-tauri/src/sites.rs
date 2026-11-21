@@ -343,6 +343,8 @@ pub struct SiteStore {
     commit: Arc<Mutex<()>>,
     /// 편집을 막을지 정하는 함수(탈리 작업이 열려 있으면 막는다).
     gate: Arc<std::sync::OnceLock<EditGate>>,
+    /// 기존 파일을 읽지 못했고 옆으로 치우지도 못했다. 원본을 빈 목록으로 덮어쓰지 않게 저장을 막는다.
+    blocked: Option<String>,
 }
 
 impl std::fmt::Debug for SiteStore {
@@ -357,6 +359,7 @@ impl SiteStore {
     /// 폴더에서 읽는다. 깨진 파일은 옆으로 치우고 빈 목록으로 시작한다(두 번째 값이 경고).
     pub fn load(dir: &Path, secrets: Arc<dyn SecretStore>) -> (SiteStore, Option<String>) {
         let path = dir.join(SITES_FILE);
+        let mut blocked = None;
         let (file, warning) = match fsutil::read_json::<SitesFile>(&path) {
             Ok(Some(file)) => (file, None),
             Ok(None) => (SitesFile::default(), None),
@@ -366,7 +369,13 @@ impl SiteStore {
                         "장소 프로필 파일이 깨져 빈 목록으로 시작합니다. 원본은 {} 에 보관했습니다. ({error})",
                         aside.display()
                     ),
-                    None => format!("장소 프로필 파일이 깨져 빈 목록으로 시작합니다. ({error})"),
+                    None => {
+                        let note = format!(
+                            "장소 프로필 파일이 깨져 빈 목록으로 시작합니다. 원본을 옮기지 못해, 지키려고 이번 실행에서는 장소 프로필을 저장하지 않습니다. ({error})"
+                        );
+                        blocked = Some(note.clone());
+                        note
+                    }
                 };
                 (SitesFile::default(), Some(note))
             }
@@ -378,6 +387,7 @@ impl SiteStore {
                 inner: Arc::new(Mutex::new(file)),
                 commit: Arc::new(Mutex::new(())),
                 gate: Arc::new(std::sync::OnceLock::new()),
+                blocked,
             },
             warning,
         )
@@ -406,6 +416,9 @@ impl SiteStore {
     }
 
     fn persist(&self, file: &SitesFile) -> Result<(), String> {
+        if let Some(why) = &self.blocked {
+            return Err(why.clone());
+        }
         fsutil::write_json_atomic(&self.path, file)
             .map_err(|error| format!("장소 프로필을 저장하지 못했습니다: {error}"))
     }

@@ -171,6 +171,8 @@
     if (updated) app.setJob(updated);
   }
 
+  let restRun = 0;
+
   function sendRest() {
     if (!job) return;
     const count = rest.filter((s) => s.state === "pending").length;
@@ -182,8 +184,11 @@
       ],
       confirm: `나머지 ${count}대 ${verb}`,
       run: async () => {
-        app.setJob({ ...job, busy: true });
-        const updated = await app.run(() => api.sendRest());
+        // 이 실행의 번호. 멈추기는 이 번호로 보낸다(끝난 실행의 늦은 멈춤이 다음 실행을 멈추지 않게).
+        restRun = Date.now();
+        const run = restRun;
+        app.setJob({ ...job, busy: true, rest_run: run });
+        const updated = await app.run(() => api.sendRest(run));
         app.setJob(updated ?? (await api.job().catch(() => null)));
       },
     };
@@ -435,7 +440,7 @@
   {#if job.busy}<div class="notice" style="margin-top:16px"><b>보내는 중입니다. 탈리 전원을 끄지 마세요.</b></div>{/if}
   <div class="actions">
     {#if job.busy}
-      <button class="btn" onclick={() => app.run(() => api.stopRest()).then(() => app.showToast("보내던 탈리까지만 끝내고 멈춥니다"))}>멈추기</button>
+      <button class="btn" onclick={() => app.run(() => api.stopRest(job?.rest_run ?? restRun)).then(() => app.showToast("보내던 탈리까지만 끝내고 멈춥니다"))}>멈추기</button>
     {:else}
       <button class="btn primary big" onclick={sendRest}>나머지 {rest.filter((s) => s.state === "pending").length}대 {verb}</button>
     {/if}

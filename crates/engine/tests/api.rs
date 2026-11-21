@@ -18,6 +18,7 @@ fn options() -> EngineOptions {
         discovery: false,
         netwatch: false,
         tally_probe_port: None,
+        link_port: Some(0),
         ..EngineOptions::default()
     }
 }
@@ -375,4 +376,29 @@ fn tally_devices_report_signal_fields_as_unknown_by_default() {
     assert!(json["server"]["devices"].as_array().unwrap().is_empty());
     assert_eq!(json["signal_poll_secs"], 60);
     assert_eq!(json["address_watch"]["watching"], 0);
+}
+
+#[test]
+fn r11_01_a_bind_change_is_shown_as_pending_until_the_server_applies_it() {
+    // 바인딩 변경 요청 직후의 상태는 '바꾸는 중'이거나 이미 새 바인딩이다. 옛 바인딩을 다 된 것처럼 보이지 않는다.
+    let engine = Engine::start(options()).unwrap();
+    let handle = engine.handle();
+    assert!(wait_for(Duration::from_secs(3), || {
+        handle.snapshot().server.socket == ServerState::Listening
+    }));
+    let before = handle.snapshot().server;
+    assert!(!before.bind_pending);
+    assert_eq!(before.requested_bind_ip, before.bind_ip);
+    handle.set_bind_interface(Ipv4Addr::LOCALHOST);
+    let now = handle.snapshot().server;
+    assert_eq!(now.requested_bind_ip, Ipv4Addr::LOCALHOST);
+    assert!(
+        now.bind_pending || (now.bind_ip == Ipv4Addr::LOCALHOST),
+        "{now:?}"
+    );
+    assert!(wait_for(Duration::from_secs(3), || {
+        let s = handle.snapshot().server;
+        !s.bind_pending && s.bind_ip == Ipv4Addr::LOCALHOST && s.socket == ServerState::Listening
+    }));
+    engine.shutdown();
 }

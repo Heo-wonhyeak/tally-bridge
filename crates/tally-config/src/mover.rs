@@ -189,7 +189,15 @@ pub struct Mover {
     options: MoverOptions,
     /// 같은 네트워크 안에서 주소를 바꿀 때 새 주소를 확인하는 함수([`crate::addrcheck`]).
     prober: Option<AddressProber>,
+    /// 보내기 직전 목적지(새 중계 PC 주소) 확인([`Mover::with_destination_guard`]).
+    destination_guard: Option<DestinationGuard>,
 }
+
+/// 탈리에 넣을 새 중계 PC 주소가 지금도 유효한지 확인하는 함수: (계획 종류, 탈리 주소, 새 중계 PC 주소) →
+/// 보내도 되면 `Ok`, 아니면 사용자에게 보일 이유. 그 탈리의 요청 잠금을 얻은 **뒤**, 저장 요청(POST)을 보내는
+/// 시도마다 바로 앞에서 부른다(잠금을 기다리거나 다시 시도하는 사이에 바뀐 것도 막는다).
+pub type DestinationGuard =
+    Arc<dyn Fn(PlanKind, Ipv4Addr, Ipv4Addr) -> Result<(), String> + Send + Sync>;
 
 impl std::fmt::Debug for Mover {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -198,6 +206,7 @@ impl std::fmt::Debug for Mover {
             .field("backups", &self.backups)
             .field("options", &self.options)
             .field("prober", &self.prober.is_some())
+            .field("destination_guard", &self.destination_guard.is_some())
             .finish()
     }
 }
@@ -210,7 +219,15 @@ impl Mover {
             backups,
             options,
             prober: None,
+            destination_guard: None,
         }
+    }
+
+    /// 보내기 직전 목적지 확인을 정한다([`DestinationGuard`]). 거부하면 그 탈리는 보내지 않고
+    /// [`FailureReason::DestinationRejected`]로 실패한다(요청은 나가지 않는다). 주지 않으면 확인하지 않는다.
+    pub fn with_destination_guard(mut self, guard: DestinationGuard) -> Mover {
+        self.destination_guard = Some(guard);
+        self
     }
 
     /// 같은 네트워크 안에서 고정 IP를 바꿀 때(같은 와이파이로 다시 쓰기, 복구 모드) 새 주소를
@@ -893,7 +910,14 @@ impl SessionCore {
             return;
         }
 
-        let outcome = self.mover.http.post_save(address, &body).await;
+        let relay_ip = new.relay_ip;
+        let kind = self.plan.kind;
+        let guard = self.mover.destination_guard.clone();
+        let check = move || match &guard {
+            Some(guard) => guard(kind, address, relay_ip),
+            None => Ok(()),
+        };
+        let outcome = self.mover.http.post_save(address, &body, &check).await;
         let (status, result) = match outcome {
             PostOutcome::Accepted(evidence) => {
                 tracing::info!(%address, ?evidence, "설정 전송이 수락됐습니다");

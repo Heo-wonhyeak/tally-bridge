@@ -8,6 +8,9 @@ import type {
   ImportResult,
   Initial,
   JobView,
+  Control,
+  ControlOutcome,
+  SourceRef,
   Mode,
   RevertTarget,
   ScanReport,
@@ -26,23 +29,39 @@ export function errorText(error: unknown): string {
   return "알 수 없는 오류가 났습니다. 다시 시도하세요.";
 }
 
+const applyControl = (control: Control) => invoke<ControlOutcome>("apply_control", { control });
+
+/** 엔진이 '확인한 뒤 상태가 바뀌어 실행하지 않았다'고 거절했는지. */
+export function isStale(error: unknown): boolean {
+  return errorText(error).includes("상태가 바뀌어 실행하지 않았습니다");
+}
+
 export const api = {
   initial: () => invoke<Initial>("get_initial"),
   snapshot: () => invoke<Snapshot>("get_snapshot"),
   ui: () => invoke<UiView>("get_ui"),
 
-  connect: (address: string) => invoke<void>("connect_atem", { address }),
-  disconnect: () => invoke<void>("disconnect_atem"),
-  setMode: (mode: Mode) => invoke<void>("set_mode", { mode }),
-  setMappingEntry: (slot: number, input: number) => invoke<void>("set_mapping_entry", { slot, input }),
-  resetMapping: () => invoke<void>("reset_mapping"),
-  setBind: (ip: string) => invoke<void>("set_bind_interface", { ip }),
-  setSignalPoll: (seconds: number) => invoke<number>("set_signal_poll", { seconds }),
+  /** 엔진 상태 변경 명령. 확인창을 거치는 명령은 확인창이 가리킨 대상을 함께 싣는다. */
+  control: (control: Control) => applyControl(control),
+  connect: (address: string, from: SourceRef) => applyControl({ op: "connect_atem", address, from }),
+  disconnect: (from: SourceRef) => applyControl({ op: "disconnect", from }),
+  connectLink: (address: string, from: SourceRef) => applyControl({ op: "connect_link", address, from }),
+  kickLinkReceiver: (ip: string, port: number, install: string) => applyControl({ op: "kick_receiver", ip, port, install }),
+  setLinkSend: (enabled: boolean) => applyControl({ op: "set_link_send", enabled }),
+  setMode: (mode: Mode, receiving: boolean) => applyControl({ op: "set_mode", mode, receiving }),
+  setMappingEntry: (slot: number, input: number, device: string) => applyControl({ op: "set_mapping_entry", slot, input, device }),
+  resetMapping: (device: string) => applyControl({ op: "reset_mapping", device }),
+  setBind: (ip: string, from: string) => applyControl({ op: "set_bind", ip, from }),
+  setSignalPoll: async (seconds: number) => {
+    const outcome = await applyControl({ op: "set_signal_poll", seconds });
+    return outcome.kind === "signal_poll" ? outcome.seconds : seconds;
+  },
 
   setTheme: (theme: Theme) => invoke<UiView>("set_theme", { theme }),
-  setExpected: (numbers: number[]) => invoke<UiView>("set_expected", { numbers }),
-  setAlias: (slot: number, name: string) => invoke<UiView>("set_alias", { slot, name }),
-  setCardFilter: (filter: CardFilter) => invoke<UiView>("set_card_filter", { filter }),
+  /** 장비별 화면 설정. `device`는 그 설정이 속한 장비 키(화면 설정의 device_key). 지금 장비와 같을 때만 바꾼다. */
+  setExpected: (numbers: number[], device: string) => invoke<UiView>("set_expected", { numbers, device }),
+  setAlias: (slot: number, name: string, device: string) => invoke<UiView>("set_alias", { slot, name, device }),
+  setCardFilter: (filter: CardFilter, device: string) => invoke<UiView>("set_card_filter", { filter, device }),
 
   copy: (value: string) => invoke<void>("copy_text", { value }),
   openLogs: () => invoke<void>("open_log_folder"),
@@ -60,8 +79,8 @@ export const api = {
   startMove: (siteId: string, addresses: string[]) => invoke<JobView>("start_move", { siteId, addresses }),
   sendTrial: (index: number) => invoke<JobView>("send_trial", { index }),
   confirmTrial: () => invoke<JobView>("confirm_trial"),
-  sendRest: () => invoke<JobView>("send_rest"),
-  stopRest: () => invoke<void>("stop_rest"),
+  sendRest: (run: number) => invoke<JobView>("send_rest", { run }),
+  stopRest: (run: number) => invoke<void>("stop_rest", { run }),
   sendOne: (index: number) => invoke<JobView>("send_one", { index }),
   closeJob: () => invoke<void>("close_job"),
   backups: () => invoke<BackupSummary[]>("list_backups"),

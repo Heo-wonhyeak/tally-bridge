@@ -1,5 +1,6 @@
 //! UI와 주고받는 공개 자료형(상태 스냅샷, 이벤트, 명령). 모두 serde로 직렬화된다.
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,65 @@ impl AtemTarget {
             ip,
             port: atem_proto::ATEM_PORT,
         })
+    }
+
+    /// 소켓 주소.
+    pub fn socket_addr(&self) -> SocketAddrV4 {
+        SocketAddrV4::new(self.ip, self.port)
+    }
+}
+
+/// 다른 TallyBridge(보내는 쪽)의 연동 주소.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LinkTarget {
+    /// 보내는 PC의 IPv4 주소(Tailscale 100.x 등).
+    pub ip: Ipv4Addr,
+    /// 연동 포트(보통 9911).
+    pub port: u16,
+}
+
+impl LinkTarget {
+    /// `"100.101.102.103"` 또는 `"100.101.102.103:9911"`을 해석한다.
+    ///
+    /// 9910(ATEM·탈리 포트)은 받지 않는다. 연동은 9910으로 하지 않는다.
+    pub fn parse(text: &str) -> Result<LinkTarget, String> {
+        let text = text.trim();
+        let target = if let Ok(addr) = text.parse::<SocketAddrV4>() {
+            LinkTarget {
+                ip: *addr.ip(),
+                port: addr.port(),
+            }
+        } else if let Ok(ip) = text.parse::<Ipv4Addr>() {
+            LinkTarget {
+                ip,
+                port: crate::defaults::LINK_PORT,
+            }
+        } else {
+            return Err(format!(
+                "보내는 PC 주소를 해석할 수 없습니다: \"{text}\" (예: 100.101.102.103)"
+            ));
+        };
+        target.validate()?;
+        Ok(target)
+    }
+
+    /// 받기 주소로 쓸 수 있는지. 사용자가 넣은 값과 설정 파일에서 되살린 값 모두 이 함수로 검사한다.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.port == 0 {
+            return Err("포트 0은 쓸 수 없습니다. 주소만 넣으세요(예: 100.101.102.103).".into());
+        }
+        if self.port == atem_proto::ATEM_PORT {
+            return Err(format!(
+                "{}은(는) ATEM·탈리가 쓰는 포트라 받기 주소로 쓸 수 없습니다. {}이(가) ATEM이면 메인의 'IP 주소로 직접 연결'에 넣어 ATEM에 직접 연결하세요. 보내는 TallyBridge PC라면 그 PC의 'PC 두 대 연결' 화면에 보이는 주소를 그대로 넣으세요(포트를 빼면 연동 포트 {}).",
+                atem_proto::ATEM_PORT,
+                self.ip,
+                crate::defaults::LINK_PORT
+            ));
+        }
+        if self.ip.is_unspecified() || self.ip.is_broadcast() || self.ip.is_multicast() {
+            return Err(format!("{}은(는) 한 PC의 주소가 아닙니다.", self.ip));
+        }
+        Ok(())
     }
 
     /// 소켓 주소.
@@ -190,15 +250,26 @@ pub struct TallyDeviceStatus {
     pub signal_age_ms: Option<u64>,
 }
 
+fn unspecified_ip() -> Ipv4Addr {
+    Ipv4Addr::UNSPECIFIED
+}
+
 /// 탈리 서버 상태.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerStatus {
     /// 소켓 상태.
     pub socket: ServerState,
-    /// 바인드하려는 IP(0.0.0.0 = 전체).
+    /// 바인드하려는 IP(0.0.0.0 = 전체). `socket` 상태가 따르는 값(적용된 바인딩)이다.
     pub bind_ip: Ipv4Addr,
     /// 실제 포트.
     pub port: u16,
+    /// 마지막으로 요청한 바인딩 IP(`set_bind_interface`가 받은 값).
+    #[serde(default = "unspecified_ip")]
+    pub requested_bind_ip: Ipv4Addr,
+    /// 바인딩을 바꾸는 중(요청한 바인딩을 탈리 서버가 아직 적용·게시하지 않았다). 이때 `socket`·`bind_ip`는
+    /// 곧 버려질 옛 소켓의 값이므로 탈리 목적지 판정에 쓰지 않는다.
+    #[serde(default)]
+    pub bind_pending: bool,
     /// 세션 최대 수.
     pub max_clients: usize,
     /// 세션 목록.
@@ -339,6 +410,456 @@ pub struct AddressWatchStatus {
     pub unchecked_reason: Option<String>,
 }
 
+/// 받는 쪽 연동 상태.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkState {
+    /// 보내는 PC에 Hello를 보내고 답을 기다린다.
+    Connecting,
+    /// 보내는 PC가 답했고 서로 TallyBridge인지 확인하는 중.
+    Handshaking,
+    /// 상태를 받고 있다.
+    Connected,
+    /// 보내는 PC가 답하지 않는다(계속 시도한다).
+    NoAnswer,
+    /// 보내는 PC가 거절했거나 이쪽에서 거절했다(잠시 뒤 다시 시도한다).
+    Refused,
+    /// 받다가 끊겨 다시 붙는 중(탈리는 모두 꺼짐).
+    Reconnecting,
+    /// 멈춤: 보내는 PC가 끊었거나 자기 자신이다. 사용자가 다시 받기를 누를 때까지 붙지 않는다.
+    Stopped,
+}
+
+/// 연동 문제·경고의 종류. 화면이 이 값으로 문장과 해결 방법을 고른다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkProblemCode {
+    /// 자기 자신(이 PC)의 주소를 넣었다.
+    SelfAddress,
+    /// 넣은 주소가 TallyBridge가 아니라 ATEM으로 보인다.
+    LooksLikeAtem,
+    /// 그 주소·포트에서 ATEM 방식으로 답했지만 TallyBridge가 아니다(TallyBridge 표시 없음).
+    NotTallyBridge,
+    /// 보내는 PC가 응답하지 않는다.
+    NoAnswer,
+    /// 상대도 다른 TallyBridge에서 받는 중이다(연쇄 금지).
+    PeerReceiving,
+    /// 상대가 이 PC에서 받는 중이다(서로 받기, 순환).
+    Loop,
+    /// 두 TallyBridge의 연동 버전이 맞지 않아 연결할 수 없다.
+    VersionIncompatible,
+    /// 보내는 PC에 받는 PC가 가득 찼다.
+    Full,
+    /// 보내는 PC에서 이 PC의 연결을 끊었다.
+    Kicked,
+    /// 받다가 링크가 끊겼다(5초 무수신, 다시 붙는 중).
+    LinkLost,
+    /// 보내는 PC가 ATEM에 연결돼 있지 않다(방향이 반대일 수 있다).
+    PeerNoAtem,
+    /// 보내는 PC가 ATEM과 끊겨 다시 붙는 중이다.
+    PeerAtemLost,
+    /// 보내는 PC에 탈리가 접속해 있다(탈리는 받는 PC로 연결해야 한다).
+    PeerHasTallies,
+    /// 같은 보내는 PC에서 받는 PC가 여러 대다.
+    ManyReceivers,
+    /// 두 TallyBridge의 앱 버전이 다르다(연결은 된다).
+    VersionMismatch,
+    /// 보내는 PC가 다른 TallyBridge에서 받는 쪽으로 바뀌어 끊었다.
+    SourceNowReceiving,
+    /// 보내는 PC에서 '이 PC에서 보내기'가 꺼져 있다.
+    SendDisabled,
+}
+
+/// 연동 문제 하나. 화면은 `code`로 문장을 고르고 나머지 값을 문장에 넣는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkProblem {
+    /// 종류.
+    pub code: LinkProblemCode,
+    /// 상대 앱 버전(버전 문제일 때).
+    #[serde(default)]
+    pub peer_version: Option<String>,
+    /// 상대 연동 프로토콜 버전(버전 문제일 때).
+    #[serde(default)]
+    pub peer_proto: Option<u16>,
+    /// ATEM으로 보이는 장비의 이름(알 때).
+    #[serde(default)]
+    pub product_name: Option<String>,
+    /// 무응답일 때: 상대 PC가 "그 포트에는 아무 프로그램도 없음"으로 답했다(앱이 꺼졌거나 다른 기기).
+    #[serde(default)]
+    pub refused: bool,
+    /// 무응답일 때: 주소가 Tailscale(100.64.0.0/10)도, 이 PC가 있는 네트워크도 아니다.
+    #[serde(default)]
+    pub not_tailscale: bool,
+    /// 수(탈리 수, 받는 PC 수).
+    #[serde(default)]
+    pub count: Option<u32>,
+}
+
+impl LinkProblem {
+    /// 종류만 있는 문제.
+    pub fn new(code: LinkProblemCode) -> LinkProblem {
+        LinkProblem {
+            code,
+            peer_version: None,
+            peer_proto: None,
+            product_name: None,
+            refused: false,
+            not_tailscale: false,
+            count: None,
+        }
+    }
+}
+
+/// 연동 상대(TallyBridge)의 정보.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPeerInfo {
+    /// PC 이름.
+    pub name: String,
+    /// 앱 버전.
+    pub app_version: String,
+    /// 연동 프로토콜 버전.
+    pub proto_version: u16,
+    /// 실행마다 바뀌는 식별 번호(16진수).
+    pub node_id: String,
+}
+
+/// 받는 쪽: 지금 받는 출처.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkSourceStatus {
+    /// 보내는 PC 주소.
+    pub target: LinkTarget,
+    /// 연동 상태.
+    pub state: LinkState,
+    /// 보내는 PC(확인된 뒤에만).
+    pub peer: Option<LinkPeerInfo>,
+    /// 받지 못하게 하는 문제(있으면 탈리는 모두 꺼져 있다).
+    pub problem: Option<LinkProblem>,
+    /// 받는 중에 알릴 경고.
+    pub warnings: Vec<LinkProblem>,
+    /// 보내는 PC가 ATEM에 연결돼 있는지(상태를 받은 뒤에만 뜻이 있다).
+    pub atem_connected: bool,
+    /// 보내는 PC의 ATEM 연결 상태.
+    pub atem_state: Option<AtemState>,
+    /// 보내는 PC가 붙은 ATEM 제품명.
+    pub product_name: Option<String>,
+    /// 보내는 PC의 장비 프로필 키(제품명@IP). 받는 PC의 화면 설정(있어야 하는 탈리)을 이 키로 둔다.
+    pub profile_key: Option<String>,
+    /// ATEM 입력 수.
+    pub input_count: Option<u8>,
+    /// 보내는 PC의 송출 기준 모드.
+    pub mode: Option<Mode>,
+    /// 보내는 PC가 적용한 번호 매핑(탈리 번호 1..40 ← ATEM 입력). 표시용이다. 받는 쪽은 다시 적용하지 않는다.
+    pub table: Vec<u16>,
+    /// 보내는 PC의 카메라 이름(탈리 번호 → 이름).
+    pub aliases: BTreeMap<u8, String>,
+    /// 카메라 이름을 확인하는 중(지금 상태와 같은 판의 이름이 아직 다 오지 않았거나 보내는 PC가 장비를 막 바꿈).
+    /// 이때 `aliases`는 비어 있다.
+    pub names_pending: bool,
+    /// 매핑 전 ATEM 입력별 플래그(입력 1부터, bit0 = Program, bit1 = Preview). 'ATEM 입력 전체' 표시용.
+    /// 탈리 출력에는 쓰지 않는다(탈리는 보내는 쪽이 한 번 매핑한 플래그를 그대로 쓴다).
+    pub inputs: Vec<u8>,
+    /// 보내는 PC에 직접 접속한 탈리 수.
+    pub sender_tally_count: u32,
+    /// 보내는 PC에 붙은 받는 PC 수(이 PC 포함).
+    pub receiver_count: u32,
+    /// 마지막 수신 뒤 지난 시간.
+    pub last_recv_age_ms: Option<u64>,
+    /// 지금 연결이 맺어진 시각(유닉스 ms).
+    pub connected_since_unix_ms: Option<u64>,
+    /// 끊긴 뒤 다시 붙은 횟수.
+    pub reconnect_count: u32,
+    /// Hello 왕복 시간(접속할 때마다 한 번).
+    pub rtt_ms: Option<f64>,
+}
+
+/// 보내는 쪽: 붙어 있는 받는 PC 하나.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkReceiverStatus {
+    /// 받는 PC 주소(이 PC에서 본 출발 주소).
+    pub ip: Ipv4Addr,
+    /// 받는 PC의 UDP 포트.
+    pub port: u16,
+    /// PC 이름.
+    pub name: String,
+    /// 앱 버전.
+    pub app_version: String,
+    /// 연동 프로토콜 버전.
+    pub proto_version: u16,
+    /// 앱 버전이 이 PC와 다른지.
+    pub version_mismatch: bool,
+    /// 그 PC에 접속한 탈리 수(그 PC가 알려 준 값).
+    pub tally_count: u32,
+    /// 그 PC에 접속한 탈리 번호(알아낸 것만).
+    pub tally_numbers: Vec<u8>,
+    /// 접속했지만 번호를 아직 읽지 못한 탈리 수.
+    pub tally_unknown: u32,
+    /// 그 PC의 탈리 접속 보고가 최근 3초 안에 왔는지(거짓이면 탈리 수·번호는 '모름': 아직 보고 전이거나 보고가
+    /// 끊겼다). 화면은 거짓이면 '확인 중'으로 보이고 아래 수·번호를 지금 접속으로 확정하지 않는다.
+    pub reported: bool,
+    /// 그 PC의 네트워크에서 ATEM이 보이는지(방향이 반대일 수 있다는 단서).
+    pub sees_atem: bool,
+    /// 붙은 시각(유닉스 ms).
+    pub connected_unix_ms: u64,
+    /// 마지막 수신 뒤 지난 시간.
+    pub last_recv_age_ms: u64,
+    /// 확인 응답이 없어 다시 보낸 횟수.
+    pub resend_count: u32,
+    /// 그 PC의 설치 식별 번호(16진수). 거절 기록과 같은 PC인지 이것으로 본다(주소·이름은 겹칠 수 있다).
+    #[serde(default)]
+    pub install: String,
+}
+
+/// 보내는 쪽: 최근에 거절한 받기 요청.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkRefusal {
+    /// 요청한 PC 주소.
+    pub ip: Ipv4Addr,
+    /// 요청한 PC 이름(알 때).
+    pub name: Option<String>,
+    /// 이유.
+    pub code: LinkProblemCode,
+    /// 요청한 PC의 앱 버전(알 때).
+    pub peer_version: Option<String>,
+    /// 요청한 PC의 연동 프로토콜 번호(알 때). 앱 버전을 모를 때도 버전 안내에 쓴다.
+    #[serde(default)]
+    pub peer_proto: Option<u16>,
+    /// 거절한 시각(유닉스 ms).
+    pub at_unix_ms: u64,
+    /// 마지막 거절 뒤 지난 시간(ms). 같은 PC가 다시 시도할 때마다 새로 적으므로, 짧으면 그 PC가 아직 다시
+    /// 붙으려는 중이고 길면 그만뒀다(이전 연결로 되돌아갔을 수 있다).
+    #[serde(default)]
+    pub age_ms: u64,
+    /// 같은 PC가 같은 이유로 거절된 횟수(1 = 처음 요청). 2 이상이면 그 PC가 다시 요청한 것이다.
+    #[serde(default = "one")]
+    pub count: u32,
+    /// 요청한 PC의 설치 식별 번호(16진수, 그 PC가 스스로 밝힌 뒤의 거절만). 같은 PC가 다른 경로로 붙었는지 이것으로 본다.
+    #[serde(default)]
+    pub install: Option<String>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// 지금 출처(대상 기준). 확인창을 연 때의 출처를 실어 보내고, 엔진은 확인 시점에 그대로일 때만 실행한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceRef {
+    /// 출처 없음.
+    None,
+    /// ATEM에 직접 연결.
+    Atem {
+        /// 주소.
+        ip: Ipv4Addr,
+        /// 포트.
+        port: u16,
+    },
+    /// 다른 TallyBridge에서 받기.
+    Link {
+        /// 주소.
+        ip: Ipv4Addr,
+        /// 포트.
+        port: u16,
+    },
+}
+
+/// 화면이 보내는 엔진 상태 변경 명령. 모두 [`crate::EngineHandle::apply`] 하나로 들어간다. 확인창을 거치는 명령은
+/// 확인창이 가리킨 대상(지금 출처·장비·받을 네트워크·역할)을 함께 보내고, 엔진은 명령 잠금 안에서 그 대상이 그대로일
+/// 때만 실행한다(바뀌었으면 거절하고 화면이 다시 확인받는다).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Control {
+    /// ATEM에 연결(지금 출처 `from`을 끊고).
+    ConnectAtem {
+        /// 주소.
+        address: String,
+        /// 확인창(또는 화면)이 본 지금 출처.
+        from: SourceRef,
+    },
+    /// 다른 TallyBridge에서 받기(지금 출처 `from`을 끊고).
+    ConnectLink {
+        /// 주소.
+        address: String,
+        /// 확인창(또는 화면)이 본 지금 출처.
+        from: SourceRef,
+    },
+    /// ATEM 연결·받기 끊기.
+    Disconnect {
+        /// 확인창이 본 지금 출처.
+        from: SourceRef,
+    },
+    /// '이 PC에서 보내기'. 끄면 지금과 이후 붙으려는 모든 받는 PC가 끊긴다(확인 문구가 그 범위 전체를 말한다).
+    SetLinkSend {
+        /// 켤지.
+        enabled: bool,
+    },
+    /// 받는 PC 하나 끊기. 결과는 서버가 처리한 뒤 [`LinkStatus::kicks`]에 남는다.
+    KickReceiver {
+        /// 주소.
+        ip: Ipv4Addr,
+        /// 포트.
+        port: u16,
+        /// 설치 번호(16진수). 그 주소의 세션이 이 PC일 때만 끊는다.
+        install: String,
+    },
+    /// 송출 기준.
+    SetMode {
+        /// 기준.
+        mode: Mode,
+        /// 확인창이 본 역할(받는 중이면 참). 확인 시점에 다르면 실행하지 않는다.
+        receiving: bool,
+    },
+    /// 매핑 한 칸.
+    SetMappingEntry {
+        /// 탈리 번호.
+        slot: u8,
+        /// ATEM 입력(0 = 꺼짐).
+        input: u16,
+        /// 화면이 본 장비 키.
+        device: String,
+    },
+    /// 지금 장비의 매핑을 1:1로.
+    ResetMapping {
+        /// 확인창이 본 장비 키.
+        device: String,
+    },
+    /// 탈리 접속을 받을 네트워크.
+    SetBind {
+        /// 새 주소(0.0.0.0 = 전체).
+        ip: Ipv4Addr,
+        /// 확인창이 본 지금 요청 주소.
+        from: Ipv4Addr,
+    },
+    /// 신호 세기 확인 주기.
+    SetSignalPoll {
+        /// 초(0 = 끔).
+        seconds: u32,
+    },
+}
+
+/// [`Control`]의 결과.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ControlOutcome {
+    /// 적용했다.
+    Done,
+    /// ATEM 연결 대상.
+    Atem {
+        /// 대상.
+        target: AtemTarget,
+    },
+    /// 받기 결과.
+    Link {
+        /// 결과.
+        outcome: LinkConnectOutcome,
+    },
+    /// 실제로 적용된 신호 세기 주기.
+    SignalPoll {
+        /// 초.
+        seconds: u32,
+    },
+    /// 끊기를 서버에 맡겼다. 실제 결과는 [`LinkStatus::kicks`]에 같은 요청 번호로 나온다(그때까지 화면은 '처리 중').
+    KickRequested {
+        /// 요청 번호.
+        request: u64,
+    },
+}
+
+/// 마지막으로 실제 연결됐던 출처('이전 출처로 다시 연결' 버튼에 보인다).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviousSource {
+    /// 출처.
+    pub source: SourceRef,
+    /// 화면에 보일 이름.
+    pub label: String,
+}
+
+/// 받는 PC 끊기 처리 결과(서버가 확정).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KickOutcome {
+    /// 끊었다.
+    Kicked,
+    /// 그 PC가 이미 떠났다.
+    Gone,
+    /// 그 주소에 다른 PC가 붙어 있어 끊지 않았다.
+    Other,
+}
+
+/// 받는 PC 끊기 결과 기록(최근 것).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KickView {
+    /// 주소.
+    pub ip: Ipv4Addr,
+    /// 포트.
+    pub port: u16,
+    /// 설치 번호(16진수).
+    pub install: String,
+    /// 끊기 요청 번호([`ControlOutcome::KickRequested`]가 돌려준 값).
+    pub request: u64,
+    /// 결과.
+    pub result: KickOutcome,
+    /// 처리 시각(유닉스 ms).
+    pub at_unix_ms: u64,
+}
+
+/// 받기 시작 요청의 결과. 같은 출처를 이미 받는 중(또는 확인 중)이면 엔진이 아무것도 바꾸지 않고 `kept`로 알린다
+/// (명령 잠금 안에서 판정한다. 화면 사본으로 판정하면 직전의 다른 선택을 놓칠 수 있다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkConnectOutcome {
+    /// 받기 대상.
+    pub target: LinkTarget,
+    /// 이미 그 출처에서 받는 중(또는 확인 중)이라 그대로 두었다.
+    pub kept: bool,
+    /// 그대로 둔 경우의 지금 상태.
+    pub state: Option<LinkState>,
+}
+
+/// 보내는 쪽: 응답 없이 사라진 받는 PC(최근 10분, 다시 붙으면 지운다).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkDeparted {
+    /// 주소.
+    pub ip: Ipv4Addr,
+    /// PC 이름.
+    pub name: String,
+    /// 사라진 시각(유닉스 ms).
+    pub at_unix_ms: u64,
+}
+
+/// 두 대 연동 상태.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkStatus {
+    /// '이 PC에서 보내기'(보내는 쪽 역할)가 켜져 있는지. 꺼져 있으면 받기 요청을 모두 거절한다.
+    pub send_enabled: bool,
+    /// 연동 포트를 열었는지.
+    pub socket: ServerState,
+    /// 연동 포트.
+    pub port: u16,
+    /// 이 PC 이름(상대 화면에 보인다).
+    pub name: String,
+    /// 실행마다 바뀌는 식별 번호(16진수).
+    pub node_id: String,
+    /// 앱 버전.
+    pub app_version: String,
+    /// 연동 프로토콜 버전.
+    pub proto_version: u16,
+    /// 받아 주는 상대 프로토콜 버전의 하한.
+    pub min_peer_proto: u16,
+    /// 보내는 쪽: 붙어 있는 받는 PC.
+    pub receivers: Vec<LinkReceiverStatus>,
+    /// 보내는 쪽: 최근에 거절한 받기 요청(1분 이내).
+    pub refusals: Vec<LinkRefusal>,
+    /// 보내는 쪽: 응답 없이 사라진 받는 PC(최근 10분).
+    pub departed: Vec<LinkDeparted>,
+    /// 받는 쪽: 마지막으로 실제 연결됐던 출처(지금 출처와 다를 때만). 새 출처가 거절되면 '이전 출처로 다시 연결'
+    /// 버튼에 보인다(누르면 연결한다. 저절로 되돌리지 않는다).
+    pub previous: Option<PreviousSource>,
+    /// 보내는 쪽: 받는 PC 끊기 처리 결과(최근 1분).
+    pub kicks: Vec<KickView>,
+    /// 받는 쪽: 지금 받는 출처. 없으면 받지 않는다.
+    pub source: Option<LinkSourceStatus>,
+}
+
 /// 상태 스냅샷. `EngineHandle::snapshot`이 돌려준다.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -372,6 +893,8 @@ pub struct Snapshot {
     /// 주소 감시 상태.
     #[serde(default)]
     pub address_watch: AddressWatchStatus,
+    /// 두 대 연동 상태.
+    pub link: LinkStatus,
 }
 
 /// 엔진 이벤트. `EngineHandle::subscribe`로 받는다.
@@ -484,6 +1007,8 @@ pub enum Event {
         /// 지금 겹쳐 있는 주소.
         conflicts: Vec<AddressConflict>,
     },
+    /// 두 대 연동 상태가 바뀌었다(자세한 것은 스냅샷 `link`).
+    LinkChanged,
 }
 
 /// UI 명령. `EngineHandle::execute`로 실행한다(같은 일을 하는 메서드도 있다).
@@ -544,6 +1069,36 @@ pub enum Command {
         /// 주소 목록.
         addresses: Vec<Ipv4Addr>,
     },
+    /// 다른 TallyBridge(보내는 쪽)에서 받는다. `address`는 "IP" 또는 "IP:포트".
+    ConnectLink {
+        /// 보내는 PC 주소.
+        address: String,
+    },
+    /// 보내는 쪽: 붙어 있는 받는 PC 하나를 끊는다.
+    KickLinkReceiver {
+        /// 받는 PC 주소.
+        ip: Ipv4Addr,
+        /// 받는 PC 포트.
+        port: u16,
+    },
+    /// 보내는 쪽: 받는 PC에 함께 보낼 카메라 이름(탈리 번호 → 이름). 저장하지 않는다.
+    SetLinkLabels {
+        /// 이름 목록.
+        labels: BTreeMap<u8, String>,
+        /// 이 이름이 어느 장비(장비 키 "제품명@IP")의 것인지. 지금 장비와 다르면 보내지 않는다.
+        #[serde(default)]
+        device_key: Option<String>,
+    },
+    /// 상대 화면에 보일 이 PC 이름. 저장하지 않는다.
+    SetLinkName {
+        /// 이름.
+        name: String,
+    },
+    /// '이 PC에서 보내기'를 켜거나 끈다(보내는 쪽 역할). 설정에 기억한다.
+    SetLinkSend {
+        /// 켜기/끄기.
+        enabled: bool,
+    },
 }
 
 #[cfg(test)]
@@ -567,6 +1122,21 @@ mod tests {
         assert_eq!(AtemTarget::parse("atem.local"), None);
         assert_eq!(AtemTarget::parse("10.0.0.5:0"), None);
         assert_eq!(AtemTarget::parse(""), None);
+    }
+
+    #[test]
+    fn link_target_parsing() {
+        let target = LinkTarget::parse(" 100.101.102.103 ").unwrap();
+        assert_eq!(target.ip, Ipv4Addr::new(100, 101, 102, 103));
+        assert_eq!(target.port, crate::defaults::LINK_PORT);
+        assert_eq!(LinkTarget::parse("127.0.0.1:39911").unwrap().port, 39911);
+        assert!(LinkTarget::parse("100.1.2.3:9910")
+            .unwrap_err()
+            .contains("9910"));
+        assert!(LinkTarget::parse("100.1.2.3:0").is_err());
+        assert!(LinkTarget::parse("0.0.0.0").is_err());
+        assert!(LinkTarget::parse("mac-mini.local").is_err());
+        assert!(LinkTarget::parse("").is_err());
     }
 
     #[test]

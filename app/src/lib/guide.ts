@@ -6,6 +6,7 @@ import { topicById, type HelpGo } from "./help";
 /** 도움말 단계가 가리키는 화면을 연다. */
 export function openScreen(go: HelpGo) {
   if (go.screen === "move") app.moveView = go.move ?? "home";
+  if (go.linkSide) app.linkSide = go.linkSide;
   app.go(go.screen);
 }
 
@@ -44,5 +45,5 @@ export function backToHelp() {
 /** 첫 실행 안내를 닫는다(다시 띄우지 않는다). */
 export async function dismissOnboarding() {
   const ui = await app.run(() => api.dismissOnboarding());
-  if (ui) app.ui = ui;
+  app.acceptUi(ui);
 }

@@ -86,6 +86,14 @@ pub struct FakeAtemStats {
     pub retransmits: u64,
     /// 유실 주입으로 버린 패킷 수(양방향).
     pub dropped: u64,
+    /// 받은 패킷 수(유실 주입 전, 모든 클라이언트).
+    pub received: u64,
+}
+
+/// 실 ATEM에 가도 되는 패킷인지: 표준 Hello(20바이트, 엔진·탈리와 같은 바이트)이거나
+/// 명령이 없는 12바이트 헤더(Ack, Hello Ack, 빈 AckRequest, 재전송 요청).
+pub fn is_standard_client_packet(data: &[u8]) -> bool {
+    data == atem_proto::hello_request() || data.len() == atem_proto::HEADER_LEN
 }
 
 struct Unacked {
@@ -115,6 +123,8 @@ struct State {
     dice: Dice,
     session_counter: u16,
     stats: FakeAtemStats,
+    /// 표준이 아닌(명령이 실린) 패킷. 실 ATEM에 보내면 안 되는 것이 왔는지 본다.
+    unexpected: Vec<Vec<u8>>,
 }
 
 type Outgoing = Vec<(SocketAddr, Vec<u8>)>;
@@ -241,6 +251,10 @@ impl State {
         if !self.online {
             return;
         }
+        self.stats.received += 1;
+        if !is_standard_client_packet(data) && self.unexpected.len() < 64 {
+            self.unexpected.push(data.to_vec());
+        }
         let Ok(header) = Header::parse(data) else {
             return;
         };
@@ -357,6 +371,7 @@ impl FakeAtem {
             dice: Dice::new(cfg.seed, cfg.loss),
             session_counter: 0,
             stats: FakeAtemStats::default(),
+            unexpected: Vec::new(),
             cfg,
         }));
 
@@ -485,6 +500,11 @@ impl FakeAtem {
     /// 통계.
     pub fn stats(&self) -> FakeAtemStats {
         lock(&self.state).stats
+    }
+
+    /// 받은 패킷 중 표준이 아닌 것(명령이 실린 것). 엔진은 ATEM에 명령을 보내지 않으므로 비어야 한다.
+    pub fn unexpected_packets(&self) -> Vec<Vec<u8>> {
+        lock(&self.state).unexpected.clone()
     }
 }
 

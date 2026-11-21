@@ -172,12 +172,15 @@ pub enum DeviceChange {
 pub struct UiSettingsStore {
     path: PathBuf,
     inner: Mutex<UiSettings>,
+    /// 기존 파일을 읽지 못했고 옆으로 치우지도 못했다. 원본을 기본값으로 덮어쓰지 않게 저장을 막는다.
+    blocked: Option<String>,
 }
 
 impl UiSettingsStore {
     /// 폴더에서 읽는다. 깨진 파일은 옆으로 치우고 기본값으로 시작한다(두 번째 값이 경고).
     pub fn load(dir: &Path) -> (UiSettingsStore, Option<String>) {
         let path = dir.join(UI_SETTINGS_FILE);
+        let mut blocked = None;
         let (settings, warning) = match fsutil::read_json::<UiSettings>(&path) {
             Ok(Some(settings)) => (settings, None),
             Ok(None) => (UiSettings::default(), None),
@@ -187,7 +190,13 @@ impl UiSettingsStore {
                         "화면 설정 파일이 깨져 기본값으로 시작합니다. 원본은 {} 에 보관했습니다. ({error})",
                         aside.display()
                     ),
-                    None => format!("화면 설정 파일이 깨져 기본값으로 시작합니다. ({error})"),
+                    None => {
+                        let note = format!(
+                            "화면 설정 파일이 깨져 기본값으로 시작합니다. 원본을 옮기지 못해, 지키려고 이번 실행에서는 화면 설정을 저장하지 않습니다. ({error})"
+                        );
+                        blocked = Some(note.clone());
+                        note
+                    }
                 };
                 (UiSettings::default(), Some(note))
             }
@@ -196,6 +205,7 @@ impl UiSettingsStore {
             UiSettingsStore {
                 path,
                 inner: Mutex::new(settings),
+                blocked,
             },
             warning,
         )
@@ -212,6 +222,9 @@ impl UiSettingsStore {
 
     /// 고친 설정을 파일에 쓰고 반영한다. 잠금을 쥔 채 파일까지 써서 겹친 저장이 옛 내용으로 덮지 않게 한다.
     fn update(&self, change: impl FnOnce(&mut UiSettings)) -> Result<UiSettings, String> {
+        if let Some(why) = &self.blocked {
+            return Err(why.clone());
+        }
         let mut settings = self.lock();
         let mut next = settings.clone();
         change(&mut next);
@@ -296,6 +309,32 @@ mod tests {
     use crate::fsutil::testing::temp_dir;
 
     const KEY: &str = "ATEM Mini@10.0.0.5";
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_settings_that_cannot_be_set_aside_are_never_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("ui-unreadable");
+        let path = dir.join(UI_SETTINGS_FILE);
+        std::fs::write(&path, r#"{"version":2,"theme":"dark","devices":{}}"#).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        // 파일은 읽을 수 없고, 폴더도 잠시 바꿀 수 없어 원본을 옆으로 옮기지 못한다.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let readable = std::fs::read(&path).is_ok();
+        let (store, warning) = UiSettingsStore::load(&dir);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            // 관리자 권한 등으로 권한을 막을 수 없는 환경.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
+        assert!(warning.unwrap().contains("저장하지 않습니다"));
+        // 폴더 권한이 돌아와도 이번 실행에서는 원본을 기본값으로 덮어쓰지 않는다.
+        assert!(store.set_theme(Theme::Light).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
 
     #[test]
     fn onboarding_notice_stays_closed_after_dismiss() {

@@ -96,6 +96,72 @@ pub async fn probe_tally(
     Some(probe_unlocked(ip, port, timeout).await)
 }
 
+/// [`probe_tally_guarded`]의 결과.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardedProbe {
+    /// 다른 요청이 [`LOCK_WAIT`] 넘게 그 탈리를 쓰고 있어 읽지 않았다.
+    Busy,
+    /// 잠금을 얻은 뒤 다시 보니 읽으면 안 되는 주소가 됐다(예: 두 대 연동 상대로 붙음). 요청하지 않았다.
+    Skipped,
+    /// 읽었다.
+    Done(TallyProbe),
+}
+
+/// [`probe_tally`]와 같지만, 잠금을 얻은 **뒤** 요청을 보내기 직전에 `still_wanted`를 다시 본다.
+/// 잠금을 기다리는 사이(최대 [`LOCK_WAIT`]) 사정이 바뀌면 아무것도 보내지 않는다.
+pub async fn probe_tally_guarded(
+    locks: &TallyLocks,
+    ip: Ipv4Addr,
+    port: u16,
+    timeout: Duration,
+    still_wanted: impl Fn() -> bool,
+) -> GuardedProbe {
+    let Ok(_guard) = tokio::time::timeout(LOCK_WAIT, locks.lock(ip)).await else {
+        return GuardedProbe::Busy;
+    };
+    if !still_wanted() {
+        return GuardedProbe::Skipped;
+    }
+    // 연결을 맺는 사이에도 사정이 바뀔 수 있어, 연결 뒤 요청을 쓰기 직전에 한 번 더 본다.
+    let html = tokio::time::timeout(timeout, fetch_checked(ip, port, &still_wanted))
+        .await
+        .ok();
+    match html {
+        Some(Err(Skipped)) => GuardedProbe::Skipped,
+        Some(Ok(page)) => GuardedProbe::Done(parse_probe(page)),
+        None => GuardedProbe::Done(TallyProbe::default()),
+    }
+}
+
+/// [`fetch_checked`]가 연결 뒤 확인에서 요청을 보내지 않았다.
+struct Skipped;
+
+/// 받은 페이지에서 번호·신호 세기를 꺼낸다(못 받았으면 모두 모름).
+fn parse_probe(html: Option<String>) -> TallyProbe {
+    match html {
+        Some(html) => TallyProbe {
+            tally_no: parse_tally_number(&html),
+            signal_dbm: parse_signal_dbm(&html),
+        },
+        None => TallyProbe::default(),
+    }
+}
+
+/// [`fetch`]와 같지만 TCP 연결 뒤 요청을 쓰기 직전에 `still_wanted`를 본다. 거짓이면 아무것도 쓰지 않는다.
+async fn fetch_checked(
+    ip: Ipv4Addr,
+    port: u16,
+    still_wanted: &impl Fn() -> bool,
+) -> Result<Option<String>, Skipped> {
+    let Ok(stream) = TcpStream::connect(SocketAddrV4::new(ip, port)).await else {
+        return Ok(None);
+    };
+    if !still_wanted() {
+        return Err(Skipped);
+    }
+    Ok(read_page(stream, ip).await)
+}
+
 async fn probe_unlocked(ip: Ipv4Addr, port: u16, timeout: Duration) -> TallyProbe {
     let html = tokio::time::timeout(timeout, fetch(ip, port))
         .await
@@ -113,7 +179,12 @@ async fn probe_unlocked(ip: Ipv4Addr, port: u16, timeout: Duration) -> TallyProb
 /// 설정 페이지를 탈리 번호 입력란까지 읽는다(상태표는 그 앞에 있다). 끝까지 읽어도 번호가
 /// 없으면 받은 만큼 돌려준다.
 async fn fetch(ip: Ipv4Addr, port: u16) -> Option<String> {
-    let mut stream = TcpStream::connect(SocketAddrV4::new(ip, port)).await.ok()?;
+    let stream = TcpStream::connect(SocketAddrV4::new(ip, port)).await.ok()?;
+    read_page(stream, ip).await
+}
+
+/// 연결된 스트림에 GET을 쓰고 설정 페이지를 읽는다.
+async fn read_page(mut stream: TcpStream, ip: Ipv4Addr) -> Option<String> {
     let request = format!("GET / HTTP/1.1\r\nHost: {ip}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.ok()?;
     let mut body = Vec::with_capacity(8192);
@@ -139,6 +210,44 @@ async fn fetch(ip: Ipv4Addr, port: u16) -> Option<String> {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn guarded_probe_checks_again_after_connect_and_writes_nothing() {
+        // 잠금 뒤 확인은 통과했지만 연결을 맺는 사이 그 주소가 연동 상대가 됐다. 요청을 한 바이트도 쓰지 않는다.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        {
+            let received = received.clone();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 256];
+                    let n = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf))
+                        .await
+                        .map(|r| r.unwrap_or(0))
+                        .unwrap_or(0);
+                    received.store(n, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let locks = TallyLocks::new();
+        let result = probe_tally_guarded(
+            &locks,
+            Ipv4Addr::LOCALHOST,
+            port,
+            Duration::from_secs(1),
+            || calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0,
+        )
+        .await;
+        assert_eq!(result, GuardedProbe::Skipped);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            received.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "요청을 쓰지 않는다"
+        );
+    }
 
     // 펌웨어 설정 페이지의 해당 줄 형식(따옴표 사이에 공백이 없다).
     const PAGE: &str = "<tr><td>Tally Light number: </td><td><input type=\"number\"size=\"5\"min=\"1\"max=\"41\"name=\"tNo\"value=\"7\"required/></td></tr>";

@@ -181,6 +181,7 @@ SiteProfile(목표 장소)  ─┐
 - 기본값(`warn_unchecked_addresses: false`, 확인 함수 없음)에서는 예전과 똑같이 동작한다. 기존 시험 143개는 그대로 통과한다.
 - **점검한 네트워크(revision 4)**: `AddressCheck::network`(`CheckedNetwork`: 와이파이 이름·중계 PC·주소 규칙)를 함께 저장한다. 계획은 `SiteProfile::valid_address_check`(지금 프로필과 네트워크가 같은 점검)만 쓴다. 점검 뒤 이 값이 바뀌었거나 `network`가 없는 옛 형식 점검은 쓰지 않고, 경고 문구가 "다시 점검하세요"로 바뀐다(`address_check_is_stale`).
 - **번호가 다른 탈리의 점유(revision 4)**: `AddressInUse::tally_no`. 그 주소를 쓰는 기기가 탈리지만 프로필에서 그 주소를 쓰기로 한 번호가 아니면 "사용 중"으로 기록한다(오류 문구에 "탈리 N번").
+- **보내기 직전 목적지 확인(2026-11-20, 두 대 연결 작업)**: `Mover::with_destination_guard(DestinationGuard)`. 확인 함수는 `(계획 종류, 탈리 주소, 새 중계 PC 주소) → Ok 또는 이유`이고, `TallyHttp`가 저장 요청(POST) 시도마다 두 번 부른다: 그 탈리의 요청 잠금을 얻은 **뒤** 연결하기 전(빠른 거부)과, **TCP 연결이 성공한 뒤 첫 바이트를 쓰기 직전**(최종 확인, 2026-11-20 revision 11: 연결을 맺는 최대 3초 사이 바인딩이 바뀐 것도 막는다). 거부하면 보내지 않고 `Failed { reason: DestinationRejected, request_sent: false }`(이번 시도는 한 바이트도 쓰지 않음, 앞선 단계에서 요청이 나간 탈리면 `request_sent: true` 유지). 앱은 이 함수에서 그 순간의 OS 주소 목록과 탈리 서버 수신 상태를 다시 읽는다. 확인 함수를 주지 않으면 예전과 똑같이 동작한다(기존 시험은 그대로 통과, 새 시험 `destination_guard_is_checked_after_the_tally_lock_before_the_post`, `destination_guard_is_checked_again_after_connect_before_the_first_write`).
 
 ## HTTP 클라이언트를 직접 만든 이유
 

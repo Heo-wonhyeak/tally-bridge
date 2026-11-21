@@ -1,10 +1,13 @@
 // 도움말 내용. 단계마다 무엇을 하는지·왜·어디를 누르는지와, 실제 화면으로 가는 곳(go)·강조할 요소(target)를 적는다.
 // 문구의 버튼 이름은 실제 화면의 버튼 이름과 같아야 한다(없는 버튼을 안내하지 않는다).
+import type { LinkSide } from "./link";
 import type { MoveView, Screen } from "./state.svelte";
 
 export interface HelpGo {
   screen: Screen;
   move?: MoveView;
+  /** 'PC 두 대 연결' 화면에서 미리 고를 쪽. */
+  linkSide?: LinkSide;
 }
 
 export interface HelpStep {
@@ -428,6 +431,111 @@ export const HELP_TOPICS: HelpTopic[] = [
         where: "탈리와 공유기 사이 거리·장애물을 줄이고, 공유기를 가운데 둡니다. '탈리 목록'의 상태 칸에 이유가 나옵니다.",
         go: { screen: "tallies" },
         target: '[data-help="tally-table"]',
+      },
+    ],
+  },
+  {
+    id: "link",
+    title: "PC 두 대 연결(Tailscale)",
+    summary: "ATEM이 다른 건물에 있을 때: Tailscale, 어느 PC에 무엇을, 탈리는 받는 PC로, 방화벽, 직접 연결 확인, 20ch로 돌아가기",
+    steps: [
+      {
+        title: "Tailscale 설치와 같은 계정 로그인",
+        what: "두 PC(ATEM 쪽 PC, 탈리 쪽 PC) 모두에 Tailscale을 설치하고 같은 계정으로 로그인합니다.",
+        why: "두 건물의 네트워크가 달라도 Tailscale이 두 PC를 100.x 주소로 잇습니다. 계정이 다르면 서로 보이지 않습니다.",
+        where: [
+          "tailscale.com/download 에서 맥·윈도우용을 받아 설치합니다.",
+          "메뉴 막대(맥)·작업 표시줄(윈도우)의 Tailscale 아이콘 → 'Log in'을 누르고 두 PC 모두 같은 계정으로 로그인합니다.",
+          "'PC 두 대 연결' 화면의 'Tailscale 설치·로그인' 칸에 이 PC의 Tailscale 주소(100.x)가 보이면 됩니다. 없으면 설치나 로그인이 안 된 것입니다.",
+        ],
+        go: { screen: "link", linkSide: "sender" },
+        target: '[data-help="link-tailscale"]',
+      },
+      {
+        title: "어느 PC에 무엇을 연결하나요",
+        what: "ATEM 쪽 PC는 '보내는 쪽', 탈리 쪽 PC는 '받는 쪽'입니다. 화면에서 이 PC가 어느 쪽인지 고릅니다.",
+        why: "방향이 바뀌면(탈리 쪽 PC가 보내는 쪽) 탈리에 불이 들어오지 않습니다. 앱이 방향이 반대인 것 같으면 경고합니다.",
+        where: [
+          "ATEM 쪽 PC(예: 청년부 맥미니): ATEM을 랜선으로 연결하고 TallyBridge 메인에서 ATEM에 연결합니다. 탈리는 붙이지 않습니다.",
+          "탈리 쪽 PC(예: 비전홀 윈도우 PC): 탈리들이 와이파이로 붙습니다. '다른 TallyBridge에서 받기'에 ATEM 쪽 PC의 Tailscale 주소를 넣습니다.",
+          "번호 매핑·카메라 이름은 ATEM 쪽 PC에서만 정합니다(받는 쪽은 바꿀 수 없음, 두 번 적용 금지).",
+        ],
+        go: { screen: "link" },
+        target: '[data-help="link-side"]',
+      },
+      {
+        title: "보내는 PC에서 '보내기 켜기'",
+        what: "ATEM 쪽 PC의 'PC 두 대 연결' → 'ATEM 쪽 PC' 첫 칸에서 '보내기 켜기'를 누릅니다.",
+        why: "보내기를 켠 PC만 다른 TallyBridge에 탈리 불 상태·카메라 이름을 내줍니다(기본 꺼짐). 꺼져 있으면 받는 PC에 \"보내기가 꺼져 있습니다\"가 뜹니다.",
+        where: "켜면 '보내기 켜짐'이 초록으로 보입니다. 끄면 붙어 있던 받는 PC의 탈리가 모두 꺼집니다(확인 단계가 있습니다).",
+        go: { screen: "link", linkSide: "sender" },
+        target: '[data-help="link-send"]',
+      },
+      {
+        title: "보내는 PC 주소 확인",
+        what: "ATEM 쪽 PC의 'PC 두 대 연결' → 'ATEM 쪽 PC'에서 이 PC의 Tailscale 주소를 확인하고 '복사'합니다.",
+        why: "탈리 쪽 PC가 이 주소로 붙습니다. 다른 건물의 랜 주소(192.168.x.x)는 Tailscale로 닿지 않습니다.",
+        where: "큰 글씨로 보이는 100.x 주소를 탈리 쪽 PC 담당에게 전합니다(같은 건물·같은 공유기일 때만 랜 주소도 됩니다).",
+        go: { screen: "link", linkSide: "sender" },
+        target: '[data-help="link-address"]',
+      },
+      {
+        title: "받는 PC에서 받기 시작",
+        what: "탈리 쪽 PC의 'PC 두 대 연결' → '탈리 쪽 PC'에서 보내는 PC 주소를 넣고 '받기 시작'을 누릅니다.",
+        why: "한 번에 한 출처만 씁니다. 받는 동안 이 PC의 ATEM 연결은 끊깁니다.",
+        where: [
+          "메인 화면 ATEM 칸 아래 '다른 TallyBridge에서 받기'에서도 같은 일을 합니다.",
+          "이미 ATEM이나 다른 PC에서 받는 중이면 '출처를 바꿀까요?'가 뜹니다. 바꾸는 동안 탈리가 꺼집니다.",
+          "새 출처가 받아 주지 않으면 저절로 되돌리지 않습니다. 이유·해결 방법이 보이고, 전에 연결됐던 출처가 있으면 '이전 출처로 다시 연결'도 보입니다(눌러야 연결합니다).",
+          "위쪽 상태 그림의 ATEM → 보내는 PC → 받는 PC → 탈리가 모두 초록이면 정상입니다.",
+          "링크가 5초 끊기면 탈리를 모두 끄고 저절로 다시 연결합니다. 보내는 PC가 ATEM과 끊겨도 바로 꺼집니다.",
+        ],
+        go: { screen: "link", linkSide: "receiver" },
+        target: '[data-help="link-receive"]',
+      },
+      {
+        title: "탈리는 받는 PC로",
+        what: "탈리 설정의 ATEM switcher IP가 받는 PC(탈리 쪽 PC)의 랜 주소여야 합니다.",
+        why: "탈리는 같은 건물의 받는 PC에 붙어 불을 받습니다. 보내는 PC에 탈리가 붙어 있으면 양쪽 화면에 경고가 뜹니다.",
+        where: [
+          "탈리 쪽 PC에서 '탈리 찾기 열기' → 탈리 찾기 → '이 PC로 연결'로 한꺼번에 바꿉니다.",
+          "Tailscale 주소(100.x)는 탈리에 넣지 않습니다(탈리는 Tailscale을 모릅니다).",
+        ],
+        go: { screen: "link", linkSide: "receiver" },
+        target: '[data-help="link-tallies"]',
+      },
+      {
+        title: "방화벽 허용",
+        what: "두 PC의 방화벽이 TallyBridge를 막지 않게 합니다.",
+        why: "보내는 PC는 UDP 9911(두 대 연결), 받는 PC는 UDP 9910(탈리)을 받습니다. 막혀 있으면 '응답하지 않습니다'가 뜹니다.",
+        where: [
+          "윈도우: 처음 실행 때 뜨는 창에서 '액세스 허용'을 누릅니다. 놓쳤다면 Windows 보안 → 방화벽 및 네트워크 보호 → '방화벽에서 앱 허용' → TallyBridge의 개인·공용을 체크합니다.",
+          "맥: 시스템 설정 → 네트워크 → 방화벽이 켜져 있으면 '옵션'에서 TallyBridge를 '들어오는 연결 허용'으로 둡니다.",
+        ],
+        go: { screen: "network" },
+        target: '[data-help="permissions"]',
+      },
+      {
+        title: "tailscale ping으로 직접 연결 확인",
+        what: "탈리 쪽 PC에서 보내는 PC까지 Tailscale이 직접(direct) 이어졌는지 봅니다.",
+        why: "중계 서버(DERP)를 거치면 지연이 늘 수 있습니다. 직접 연결이면 가장 빠릅니다.",
+        where: [
+          "터미널(윈도우: 명령 프롬프트)에서 tailscale ping 100.x.x.x(보내는 PC 주소)를 입력합니다.",
+          "'via DERP(...)'로 나오다가 'via 공인IP:포트'로 바뀌면 직접 연결입니다. 계속 DERP면 두 건물 공유기의 UDP가 막혀 있을 수 있습니다(동작은 하지만 느릴 수 있음).",
+          "답이 없으면 두 PC가 같은 계정인지, Tailscale이 켜져 있는지 확인합니다.",
+        ],
+      },
+      {
+        title: "20ch(이 건물 ATEM)로 돌아가기",
+        what: "탈리 쪽 PC에서 '받기 끊기'를 누르고 메인에서 이 건물 ATEM에 연결합니다.",
+        why: "한 번에 한 출처만 씁니다. 탈리는 이 PC에 그대로 붙어 있어 바꿀 것이 없습니다.",
+        where: [
+          "메인 ATEM 칸의 'ATEM에 직접 연결' → 검색된 ATEM 고르기 또는 'IP 주소로 직접 연결'.",
+          "번호 매핑은 이 PC에 저장된 그 ATEM의 매핑을 다시 씁니다.",
+          "다시 청년부 ATEM을 쓸 때는 '다른 TallyBridge에서 받기'에 주소를 다시 넣습니다.",
+        ],
+        go: { screen: "link", linkSide: "receiver" },
+        target: '[data-help="link-back"]',
       },
     ],
   },
