@@ -273,6 +273,25 @@ pub struct Loaded {
     pub save_blocked: bool,
 }
 
+/// 원자적으로 교체되는 설정 파일을 읽는다. Windows에서 교체 중 접근이 거부되면
+/// 20ms 간격으로 최대 9번 더 시도하고 마지막 읽기 결과를 돌려준다.
+pub fn read_settings_text(path: &Path) -> io::Result<String> {
+    let mut retries_left = if cfg!(windows) { 9 } else { 0 };
+    loop {
+        match fs::read_to_string(path) {
+            Err(error)
+                if retries_left > 0
+                    && (error.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(error.raw_os_error(), Some(5 | 32))) =>
+            {
+                retries_left -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// 설정을 읽고, 저장해도 되는지도 함께 알려 준다.
 ///
 /// - 파일 없음(처음 실행): 기본값, 저장 가능.
@@ -280,7 +299,7 @@ pub struct Loaded {
 /// - 형식이 깨짐: 원본을 `settings.corrupt-…json`으로 치우고 기본값. 치우지 못하면 저장 잠금.
 pub fn load_checked(dir: &Path) -> Loaded {
     let path = dir.join(SETTINGS_FILE);
-    let text = match fs::read_to_string(&path) {
+    let text = match read_settings_text(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Loaded {

@@ -301,7 +301,7 @@ pub async fn import_site(app: AppHandle, core: Shared<'_>) -> Reply<Option<Impor
                 "파일이 너무 큽니다. TallyBridge 장소 프로필 파일이 맞는지 확인하세요.".into(),
             );
         }
-        let text = std::fs::read_to_string(&path)
+        let text = tallybridge_engine::config::read_settings_text(&path)
             .map_err(|e| format!("파일을 읽지 못했습니다({}): {e}", path.display()))?;
         sites.import_json(&text).map(Some)
     })

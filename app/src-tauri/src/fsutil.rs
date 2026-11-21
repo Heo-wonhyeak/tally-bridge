@@ -48,7 +48,7 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// JSON 파일을 읽는다. 파일이 없으면 `Ok(None)`.
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
-    let text = match fs::read_to_string(path) {
+    let text = match tallybridge_engine::config::read_settings_text(path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
