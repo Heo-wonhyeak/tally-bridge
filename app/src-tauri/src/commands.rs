@@ -1074,7 +1074,7 @@ mod tests {
     #[test]
     fn r19_every_state_changing_command_is_checked_against_its_target() {
         // 이 파일의 화면 명령(#[tauri::command])을 기계적으로 모아 분류한다.
-        let whole = include_str!("commands.rs");
+        let whole = include_str!("commands.rs").replace("\r\n", "\n");
         let source = &whole[..whole.find("#[cfg(test)]").unwrap()];
         let mut names = Vec::new();
         for chunk in source.split("#[tauri::command]").skip(1) {

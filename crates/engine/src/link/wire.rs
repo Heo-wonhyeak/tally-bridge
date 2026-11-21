@@ -883,6 +883,7 @@ pub(crate) mod tests {
             ("client.rs", include_str!("client.rs")),
             ("mod.rs", include_str!("mod.rs")),
         ] {
+            let source = source.replace("\r\n", "\n");
             let direct = ["atem_proto", "::packet("].concat();
             assert!(
                 !source.contains(&direct),

@@ -949,8 +949,8 @@ mod tests {
     fn r7_every_tally_writer_is_called_only_inside_the_guards() {
         // tally-config에서 탈리에 쓰는 공개 함수(pub async fn send…)를 소스에서 기계적으로 모은다.
         let library = [
-            include_str!("../../../crates/tally-config/src/mover.rs"),
-            include_str!("../../../crates/tally-config/src/recovery.rs"),
+            include_str!("../../../crates/tally-config/src/mover.rs").replace("\r\n", "\n"),
+            include_str!("../../../crates/tally-config/src/recovery.rs").replace("\r\n", "\n"),
         ];
         let mut writers: Vec<String> = Vec::new();
         for source in library {
@@ -970,7 +970,7 @@ mod tests {
             "tally-config의 탈리 전송 함수 목록이 바뀌었다. 새 함수도 보내기 직전 검사를 거치게 하라"
         );
         // 앱에서 그 함수들을 부르는 곳은 모두 보내기 직전 검사 함수(guarded_send, guarded_recovery_send) 안에만 있어야 한다.
-        let commands = include_str!("commands.rs");
+        let commands = include_str!("commands.rs").replace("\r\n", "\n");
         let guard_spans: Vec<(usize, usize)> =
             ["async fn guarded_send(", "async fn guarded_recovery_send("]
                 .iter()

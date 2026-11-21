@@ -1,8 +1,13 @@
 // revision 5 재현 시험: 리뷰 R4-07~R4-11과 같은 종류 점검(모름/없음, 확인되지 않은 단정).
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import * as domain from "../src/lib/domain.ts";
 import * as link from "../src/lib/link.ts";
+
+function readSource(path) {
+  return readFileSync(new URL(path, import.meta.url), "utf8").replaceAll("\r\n", "\n");
+}
 
 function receiver(name, count, numbers, extra = {}) {
   return {
@@ -411,10 +416,9 @@ test("R14-02 같은 종류: 같은 주소의 다른 PC가 붙어 있어도 그 P
 });
 
 // ---- revision 16 재현 ----
-import { readdirSync, readFileSync } from "node:fs";
 
 test("R15-01: 같은 출처 중복 판정을 화면 사본으로 하지 않는다(엔진 결과 kept로 안내)", () => {
-  const src = readFileSync(new URL("../src/lib/linkActions.ts", import.meta.url), "utf8");
+  const src = readSource("../src/lib/linkActions.ts");
   assert.doesNotMatch(src, /sameSource(Connected|Pending)\(/, "화면 사본으로 명령을 버리지 않는다");
   assert.match(src, /\.kept/, "엔진이 돌려준 결과로 '그대로 유지'를 안내한다");
 });
@@ -476,11 +480,11 @@ test("R16-03: 거절 안내는 원인 조합(역할+버전, 보내기 꺼짐+버
 
 test("R16-04: 확인창을 여는 선택은 취소하면 실제 값으로 표시를 되돌린다", () => {
   for (const [f, name] of [["../src/views/NetworkView.svelte", "bind"], ["../src/views/SettingsView.svelte", "mode"]]) {
-    const src = readFileSync(new URL(f, import.meta.url), "utf8");
+    const src = readSource(f);
     assert.match(src, new RegExp(`cancel: \\(\\) => showRadio\\("${name}"`), f);
     assert.match(src, /type="radio" name="[a-z]+" value=/, `${f}: 라디오에 값이 있어야 되돌릴 수 있다`);
   }
-  const dialog = readFileSync(new URL("../src/components/ConfirmDialog.svelte", import.meta.url), "utf8");
+  const dialog = readSource("../src/components/ConfirmDialog.svelte");
   assert.match(dialog, /request\?\.cancel\?\.\(\)/);
 });
 
@@ -503,7 +507,7 @@ test("R19: 새 출처가 거절되면 그 출처의 원인별 해결 방법을 �
 });
 
 test("R19: 확인창을 거치는 명령은 확인창이 가리킨 대상을 함께 싣는다(엔진이 확인 시점에 그대로일 때만 실행)", () => {
-  const api = readFileSync(new URL("../src/lib/api.ts", import.meta.url), "utf8");
+  const api = readSource("../src/lib/api.ts");
   for (const [name, arg] of [["connect", "from: SourceRef"], ["disconnect", "from: SourceRef"], ["connectLink", "from: SourceRef"], ["kickLinkReceiver", "install: string"], ["setMode", "receiving: boolean"], ["setMappingEntry", "device: string"], ["resetMapping", "device: string"], ["setBind", "from: string"], ["setExpected", "device: string"], ["setAlias", "device: string"], ["setCardFilter", "device: string"]]) {
     assert.match(api, new RegExp(`\\n  ${name}: \\([^)]*${arg.replace(/[()]/g, "")}`), `${name}: ${arg}`);
   }
@@ -511,7 +515,7 @@ test("R19: 확인창을 거치는 명령은 확인창이 가리킨 대상을 함
 });
 
 test("R19: 출처 바꾸기는 확인창(바꾸는 동안 탈리가 꺼집니다)을 거치고, 보내기 끄기 문구는 지금과 이후의 모든 받는 PC를 말한다", () => {
-  const actions = readFileSync(new URL("../src/lib/linkActions.ts", import.meta.url), "utf8");
+  const actions = readSource("../src/lib/linkActions.ts");
   assert.match(actions, /바꾸는 동안 이 PC의 탈리가 꺼집니다/);
   assert.match(actions, /확인하는 사이 붙은 PC를 포함해 이 PC에서 받는 모든 PC/);
   assert.match(actions, /저절로 되돌리지 않습니다/);
@@ -525,7 +529,7 @@ function sources(dir) {
   for (const name of readdirSync(new URL(dir, import.meta.url), { withFileTypes: true })) {
     const path = `${dir}/${name.name}`;
     if (name.isDirectory()) out.push(...sources(path));
-    else if (/\.(ts|svelte)$/.test(name.name)) out.push([path, readFileSync(new URL(path, import.meta.url), "utf8")]);
+    else if (/\.(ts|svelte)$/.test(name.name)) out.push([path, readSource(path)]);
   }
   return out;
 }
@@ -545,22 +549,22 @@ test("R19-04: 장비별 화면 설정을 받는 응답은 모두 acceptUi 하나
     assert.doesNotMatch(src, /\bapp\.ui\s*=(?!=)|this\.ui\s*=(?!=)/, `${path}: 화면 설정 직접 대입`);
     if (!path.endsWith("state.svelte.ts")) assert.doesNotMatch(src, /rawUi\s*=(?!=)/, `${path}: rawUi 직접 대입`);
   }
-  const state = readFileSync(new URL("../src/lib/state.svelte.ts", import.meta.url), "utf8");
+  const state = readSource("../src/lib/state.svelte.ts");
   assert.equal((state.match(/this\.rawUi\s*=(?!=)/g) ?? []).length, 1, "rawUi는 acceptUi 안에서만 바뀐다");
   assert.match(state, /acceptUi\(ui[^)]*\)[^{]*\{[\s\S]*?ui\.device_key !== deviceKeyOf\(this\.snapshot\)/);
 });
 
 test("R19-05: 끊기 결과는 엔진이 돌려준 요청 번호로 찾는다(시각으로 짝짓지 않는다)", () => {
-  const state = readFileSync(new URL("../src/lib/state.svelte.ts", import.meta.url), "utf8");
+  const state = readSource("../src/lib/state.svelte.ts");
   const settle = state.slice(state.indexOf("settleKicks(snapshot"), state.indexOf("get uiForCurrentDevice"));
   assert.match(settle, /kick\.request === request/);
   assert.doesNotMatch(settle, /at_unix_ms|Date\.now/);
-  const actions = readFileSync(new URL("../src/lib/linkActions.ts", import.meta.url), "utf8");
+  const actions = readSource("../src/lib/linkActions.ts");
   assert.match(actions, /outcome\.request/);
 });
 
 test("R19-02: 보내는 중인 PC에서 받기로 바꾸는 확인창은 받는 PC들의 끊김과 다시 받을 수 없음을 말한다", () => {
-  const actions = readFileSync(new URL("../src/lib/linkActions.ts", import.meta.url), "utf8");
+  const actions = readSource("../src/lib/linkActions.ts");
   assert.match(actions, /연결이 모두 끊겨 그 PC들의 탈리가 꺼집니다/);
   assert.match(actions, /어떤 PC도 이 PC에서 다시 받을 수 없습니다/);
   assert.match(actions, /from\.kind === "none" && !sending/, "출처가 없어도 보내는 중이면 확인받는다");
@@ -578,7 +582,7 @@ test("R20-05: 복구 버튼은 이전 출처가 있고 지금 연결이 실패·
   assert.ok(domain.recoveryOffer(failingLink));
   assert.equal(domain.recoveryOffer(snapshot({ link: { previous: prevA } })), null, "지금 연결이 정상이면 없음");
   assert.equal(domain.recoveryOffer(snapshot({ atem: { state: "disconnected", target: null } , link: { previous: prevA } })), null, "사용자가 끊어 아무 출처도 없으면 없음");
-  const view = readFileSync(new URL("../src/views/LinkView.svelte", import.meta.url), "utf8");
+  const view = readSource("../src/views/LinkView.svelte");
   assert.ok(view.indexOf("data-recovery") < view.indexOf('{#if side === "sender"}'), "역할 탭 밖(위)에 있다");
 });
 
@@ -597,12 +601,12 @@ test("R20-06: 확인창은 바꾼 뒤 실제로 생기는 복구 버튼만 말�
   assert.deepEqual(link.previousAfterSwitch(idle, { kind: "none" }, "100.64.0.50"), { label: "청년부 맥미니" });
   assert.equal(link.previousAfterSwitch(idle, { kind: "none" }, "100.64.0.9"), "none");
   assert.equal(link.previousAfterSwitch(failing, { kind: "link", ip: "100.64.0.31", port: 9911 }, "100.64.0.50"), "maybe");
-  const actions = readFileSync(new URL("../src/lib/linkActions.ts", import.meta.url), "utf8");
+  const actions = readSource("../src/lib/linkActions.ts");
   assert.match(actions, /되돌아갈 이전 출처가 없으니/);
 });
 
 test("R20-02·04: 끊기 대기는 결과를 놓쳐도 끝나고, 화면 설정 재요청은 화면 스냅샷 하나당 한 번", () => {
-  const state = readFileSync(new URL("../src/lib/state.svelte.ts", import.meta.url), "utf8");
+  const state = readSource("../src/lib/state.svelte.ts");
   assert.match(state, /startKick\(request: number, install: string\)[\s\S]*?setTimeout\([\s\S]*?KICK_WAIT_MS\)/);
   assert.match(state, /if \(this\.uiRequestedFor === this\.snapshotSeq\) return;/);
   assert.doesNotMatch(state, /uiFetching/);
@@ -618,7 +622,7 @@ test("R21-01: 정상이던 링크 A가 끊겨 재연결 중일 때 바꾸면(A�
   // 바꾼 뒤(B 무응답): 엔진이 A를 previous로 알린다 → 버튼이 생긴다. 확인창의 조건부 안내와 맞는다.
   const after = snapshot({ atem: { state: "disconnected", target: null }, link: { previous: prevA, source: { state: "connecting", target: { ip: "100.64.0.31", port: 9911 } } } });
   assert.equal(domain.recoveryOffer(after)?.label, "청년부 맥미니");
-  const actions = readFileSync(new URL("../src/lib/linkActions.ts", import.meta.url), "utf8");
+  const actions = readSource("../src/lib/linkActions.ts");
   assert.match(actions, /'이전 출처로 다시 연결' 버튼이 보이면 눌러/);
 });
 
