@@ -408,11 +408,13 @@ cargo run -p tallybridge-sim -- fake-tally --server 127.0.0.1:39910 --count 4
 
 통합 시험은 실제 UDP(루프백)와 실제 타이머로 돈다. ATEM 끊김 시험만 시간을 줄이려고 무수신 판정을 5초 → 1.5초로 낮췄다.
 
-#### 윈도우 CI의 두 대 연동 시험 (2026-11-23)
+#### 윈도우 CI의 시뮬레이터 통합 시험 (2026-11-23)
 
 같은 윈도우 러너에서 연동 시험 55건을 기본 병렬과 직렬로 각각 5회 실행했다. 병렬은 274/275건, 직렬은 275/275건 통과했다. 병렬 2회차의 30% 패킷 유실 시험에서는 CPU 사용률 100%가 7개 표본 연속 관측됐고, 보내는 쪽 링크 서버의 주기 처리 간격이 3.8초까지 벌어졌다. 변경 후 3.028초에 받는 엔진이 올바른 상태를 적용했지만 4번 탈리는 10초 안에 점등하지 못했다. [직렬·병렬 비교 실행](https://github.com/Heo-wonhyeak/tally-bridge/actions/runs/45090160631)
 
-이 결과에 따라 윈도우 CI에서는 시간에 민감한 `sim --test link`만 `--test-threads=1`로 한 번 실행해 시험 간 자원 경합을 줄인다. 다른 시험은 기본 병렬도를 사용하고 어느 시험이든 실패하면 빌드를 중단한다. 별도 러너에서 부하와 병렬도를 바꿔 실행한 집중 시험은 24/24건 통과했다. 이 조사로 CPU 부하나 병렬도가 시간 초과의 원인인지는 확정할 수 없었다. 이전의 수동 소등 지연과 초기 연결이 `Handshaking`에 머문 현상도 재현되지 않았다. 윈도우 PC 두 대와 실제 탈리에서 초기 연결과 소등을 확인해야 한다. [부하 대조 실행](https://github.com/Heo-wonhyeak/tally-bridge/actions/runs/45092575650) · [소등 지연 기록](https://github.com/Heo-wonhyeak/tally-bridge/actions/runs/44853224142) · [초기 연결 만료 기록](https://github.com/Heo-wonhyeak/tally-bridge/actions/runs/45088232309)
+별도 러너에서 부하와 병렬도를 바꿔 실행한 집중 시험은 24/24건 통과했다. 이 조사로 CPU 부하나 병렬도가 시간 초과의 원인인지는 확정할 수 없었다. 이전의 수동 소등 지연과 초기 연결이 `Handshaking`에 머문 현상도 재현되지 않았다. 윈도우 PC 두 대와 실제 탈리에서 초기 연결과 소등을 확인해야 한다. [부하 대조 실행](https://github.com/Heo-wonhyeak/tally-bridge/actions/runs/45092575650) · [소등 지연 기록](https://github.com/Heo-wonhyeak/tally-bridge/actions/runs/44853224142) · [초기 연결 만료 기록](https://github.com/Heo-wonhyeak/tally-bridge/actions/runs/45088232309)
+
+처음에는 `link`만 직렬로 분리했다. 다음 윈도우 CI에서는 기본 병렬로 실행한 `relay`에서 초기화 대체 경로와 IP 변경 후 프로필 적용 시험이 2초 안에 기대한 점등 상태에 도달하지 못했고, 만원으로 거절된 탈리가 빈자리에 다시 붙는 시험은 15초를 넘겼다. 이제 윈도우 CI는 시험 간 자원 경합을 줄이기 위해 `tallybridge-sim`의 모든 통합 시험(`link`, `relay`와 이후 추가되는 대상)을 `--test-threads=1`로 한 번씩 실행한다. 단위·문서 시험과 다른 크레이트는 기본 병렬도로 실행하며 어느 시험이든 실패하면 빌드를 중단한다. [relay 실패 기록](https://github.com/Heo-wonhyeak/tally-bridge/actions/runs/45093472672/job/137428010421)
 
 ### 8.3 지연 측정값
 가짜 ATEM이 변경 패킷을 보내기 직전부터 각 가짜 탈리가 그 상태의 `TlIn`을 받을 때까지. 같은 맥, 루프백, 릴리스 빌드. **네트워크 지연과 ESP8266 처리 시간은 들어 있지 않다.**
