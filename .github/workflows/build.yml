@@ -51,8 +51,28 @@ jobs:
         working-directory: app
         run: npm ci
 
-      - name: cargo test --workspace
-        run: cargo test --workspace
+      - name: 워크스페이스 시험 (시뮬레이터 제외)
+        run: cargo test --workspace --exclude tallybridge-sim
+
+      - name: 시뮬레이터 단위 시험과 나머지 통합 시험
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sim = $metadata.packages | Where-Object name -eq 'tallybridge-sim'
+          $integrationTests = @()
+          foreach ($target in $sim.targets) {
+            if ($target.test -and $target.kind -contains 'test' -and $target.name -ne 'link') {
+              $integrationTests += '--test', $target.name
+            }
+          }
+          cargo test -p tallybridge-sim --lib --bins @integrationTests
+
+      - name: 시뮬레이터 문서 시험
+        run: cargo test -p tallybridge-sim --doc
+
+      - name: 두 대 연동 통합 시험 (직렬)
+        run: cargo test -p tallybridge-sim --test link -- --test-threads=1
 
       - name: 앱 빌드(Tauri, NSIS)
         working-directory: app
