@@ -14,6 +14,8 @@
     if (app.moveView === "home") return "home";
     if (app.moveView === "finder") return "finder";
     if (app.job?.kind === "recovery") return "recovery";
+    // 밝기·번호 작업은 '탈리 설정' 화면에서 진행한다(여기서는 홈의 '이어서 하기'로 안내).
+    if (app.job?.device_edit) return "home";
     if (app.job) return "wizard";
     return app.moveView;
   });

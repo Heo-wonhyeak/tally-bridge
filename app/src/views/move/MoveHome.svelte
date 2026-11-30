@@ -78,7 +78,10 @@
   <Banner kind="info" title="진행 중인 작업이 있습니다: {job.label}">
     한 번에 한 작업만 할 수 있습니다. 이 작업을 끝내고 닫아야 새 작업을 시작할 수 있습니다.
     {#snippet actions()}
-      <button class="btn primary slim" onclick={() => (app.moveView = job.kind === "recovery" ? "recovery" : "wizard")}>이어서 하기</button>
+      <button
+        class="btn primary slim"
+        onclick={() => (job.device_edit ? app.go("tally-settings") : (app.moveView = job.kind === "recovery" ? "recovery" : "wizard"))}
+      >이어서 하기</button>
     {/snippet}
   </Banner>
 {/if}

@@ -10,7 +10,13 @@ import type {
   JobView,
   Control,
   ControlOutcome,
+  DeviceEditInput,
+  DeviceStep,
+  EditRecord,
+  IdentifyStarted,
+  IdentifyStatus,
   SourceRef,
+  TallyRead,
   Mode,
   RevertTarget,
   ScanReport,
@@ -20,6 +26,7 @@ import type {
   Snapshot,
   Theme,
   UiView,
+  ApprovedHolder,
 } from "./types";
 
 /** 오류를 사용자 문장으로 바꾼다. */
@@ -86,8 +93,9 @@ export const api = {
   backups: () => invoke<BackupSummary[]>("list_backups"),
   revertTargets: (backupId: string) => invoke<RevertTarget[]>("revert_targets", { backupId }),
   /** `addresses`: 백업 항목 번호 → DHCP로 옮긴 탈리의 지금 주소. */
-  startRevert: (backupId: string, addresses: Record<number, string> = {}) =>
-    invoke<JobView>("start_revert", { backupId, addresses }),
+  /** `approved`: '같은 번호로 두 대 쓰기'를 고를 때 확인한 (주소, 번호) 쌍(그 밖의 탈리·번호면 거절). */
+  startRevert: (backupId: string, addresses: Record<number, string> = {}, allowDuplicate = false, approved: ApprovedHolder[] = []) =>
+    invoke<JobView>("start_revert", { backupId, addresses, allowDuplicate, approved }),
   startRecovery: (siteId: string) => invoke<JobView>("start_recovery", { siteId }),
   recoveryRead: (expectedTallyNo: number | null) => invoke<JobView>("recovery_read", { expectedTallyNo }),
   recoverySend: () => invoke<JobView>("recovery_send"),
@@ -101,6 +109,22 @@ export const api = {
   startRelink: (addresses: string[], relayIp: string) => invoke<JobView>("start_relink", { addresses, relayIp }),
   checkArrival: (restart = false) => invoke<ArrivalView>("check_arrival", { restart }),
   dismissOnboarding: () => invoke<UiView>("dismiss_onboarding"),
+
+  /** 보관해 둔 탈리 설정(밝기). 탈리에 아무것도 보내지 않는다. */
+  tallySettings: () => invoke<TallyRead[]>("get_tally_settings"),
+  /** 탈리 설정 페이지를 한 대씩 읽는다(`addresses`가 없으면 접속한 탈리 전부). 송출 중인 탈리는 읽지 않는다. */
+  readTallySettings: (addresses: string[] | null) => invoke<TallyRead[]>("read_tally_settings", { addresses }),
+  /** 밝기 %(1~100) → 값(1~255) 표. 0번째가 1%. */
+  brightnessScale: () => invoke<number[]>("brightness_scale"),
+  tallyEditHistory: () => invoke<EditRecord[]>("tally_edit_history"),
+  startDeviceEdit: (edits: DeviceEditInput[], allowDuplicate: boolean, approved: ApprovedHolder[] = []) =>
+    invoke<JobView>("start_device_edit", { edits, allowDuplicate, approved }),
+  /** 한 대씩 보내고 다시 접속을 확인한다. 멈추기는 `stopRest(run)`. */
+  runDeviceEdit: (run: number, step: DeviceStep) => invoke<JobView>("run_device_edit", { run, step }),
+  identifyStart: (address: string) => invoke<IdentifyStarted>("identify_start", { address }),
+  /** 확인창에 보인 번호(켜 볼 수 있는 번호)만 차례로 켠다. */
+  identifyAllStart: (numbers: number[]) => invoke<IdentifyStatus>("identify_all_start", { numbers }),
+  identifyStop: () => invoke<boolean>("identify_stop"),
 
   qaEnabled: () => invoke<boolean>("qa_enabled"),
   qaFlow: () => invoke<string | null>("qa_flow"),

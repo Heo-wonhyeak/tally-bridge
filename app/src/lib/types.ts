@@ -229,6 +229,65 @@ export interface LinkStatus {
   source: LinkSource | null;
 }
 
+export type IdentifyEndReason = "completed" | "stopped" | "replaced" | "on_program" | "on_preview" | "number_changed" | "shutdown";
+
+/** 지금 초록을 깜빡이는 번호('불 켜 보기'). */
+export interface IdentifyActive {
+  tally_no: number;
+  /** 접속해 있고 그 번호인 탈리 대수. 2 이상이면 함께 깜빡인다. */
+  same_number: number;
+  lit: boolean;
+  blink: number;
+  blinks: number;
+  remaining_ms: number;
+}
+
+export interface IdentifyEnded {
+  tally_no: number;
+  reason: IdentifyEndReason;
+  at_unix_ms: number;
+}
+
+export interface IdentifySweepItem {
+  tally_no: number;
+  same_number: number;
+  state: "waiting" | "running" | "done";
+  /** 끝난 이유. 송출·프리뷰 중이라 건너뛴 번호는 on_program·on_preview. */
+  reason: IdentifyEndReason | null;
+}
+
+/** '차례로 모두 켜 보기' 진행 상태. */
+export interface IdentifySweep {
+  running: boolean;
+  total: number;
+  done: number;
+  items: IdentifySweepItem[];
+}
+
+export interface IdentifyStatus {
+  active: IdentifyActive | null;
+  sweep: IdentifySweep | null;
+  last: IdentifyEnded | null;
+}
+
+/** 진행 중인 '색 진단'(화면 맨 위에 '시험 중' 띠를 띄운다). */
+export interface DiagRunning {
+  tally_no: number;
+  same_number: number;
+  interval_ms: number;
+  count: number;
+  step: number;
+  remaining: number;
+  color: "green" | "red" | "off";
+  started_unix_ms: number;
+  elapsed_ms: number;
+}
+
+export interface DiagStatus {
+  running: DiagRunning | null;
+  last: { tally_no: number; reason: string; sent: number; count: number; interval_ms: number; at_unix_ms: number } | null;
+}
+
 export interface Snapshot {
   engine_version: string;
   now_unix_ms: number;
@@ -262,6 +321,13 @@ export interface Snapshot {
     unchecked_reason: string | null;
   };
   link: LinkStatus;
+  /** '불 켜 보기' 상태(탈리 플래그 `tally`에는 시험 신호가 들어 있지 않다). */
+  identify?: IdentifyStatus;
+  /** '색 진단' 상태. */
+  diag?: DiagStatus;
+  /** 화면이 덧붙이는 값(엔진이 주지 않는다): 방금 밝기·번호를 저장해 재시작 중인 탈리의 번호·주소. 이 번호는
+   * 그동안 '미접속'으로 보지 않는다(`domain.numberPresence`). */
+  restarting?: { numbers: number[]; ips: string[] };
 }
 
 export type Theme = "system" | "light" | "dark";
@@ -320,6 +386,118 @@ export interface EntryView {
   readiness: "ready" | "rejected" | "read_failed";
   wifi_connected: boolean | null;
   signal_dbm: number | null;
+  /** 지금 기기 설정(탈리 번호·LED 막대 밝기). */
+  device_current: DeviceValues | null;
+  /** 바꿀 기기 설정. */
+  device_new: DeviceValues | null;
+}
+
+/** 탈리 한 대의 기기 설정 값. 밝기 %는 러스트(tally-config)가 계산한 값이다. */
+export interface DeviceValues {
+  tally_no: number;
+  /** LED 막대 밝기 값(0~255). 255가 최대. */
+  brightness: number;
+  percent: number;
+}
+
+export type DevicePhase =
+  | "idle"
+  | "sending"
+  | "rejoining"
+  | "verified"
+  | "rejoined_unread"
+  | "unverified"
+  | "mismatch"
+  | "no_rejoin"
+  | "skipped_program"
+  | "halted";
+
+/** 기기 설정 작업에서 탈리 한 대의 진행 단계(전송 상태에 더해 다시 접속·값 확인). */
+export interface DeviceRow {
+  index: number;
+  phase: DevicePhase;
+  waited_ms: number | null;
+  detail: string | null;
+  /** halted: 못 보낸 탈리의 순번. */
+  blocked_by: number | null;
+  /** no_rejoin: 사용자가 기다리기를 멈췄는지. */
+  stopped: boolean;
+  /** skipped_program: 앞선 시도의 요청이 나갔을 수 있는지(설정이 바뀌었을 수 있다). */
+  earlier_sent: boolean;
+  /** halted: 앞 탈리를 못 보낸 것이 아니라 그 새 번호를 아직 확인하지 못해 멈췄는지. */
+  unconfirmed: boolean;
+  /** 이 탈리에 마지막으로 보내기 시작한 뒤 지난 시간(재시작 중 판정용). */
+  sent_age_ms: number | null;
+  /** 마지막으로 보내기 시작한 시각(유닉스 ms). */
+  sent_unix_ms: number | null;
+}
+
+export type HaltKind = "failed" | "no_rejoin" | "unverified" | "mismatch" | "stopped";
+
+/** 기기 설정(밝기·번호) 작업의 진행 상태. */
+export interface DeviceRunView {
+  /** 밝기·번호를 되돌리는 작업인지. */
+  revert: boolean;
+  started: boolean;
+  rows: DeviceRow[];
+  /** 진행이 멈춘 자리(사용자가 계속할지 정한다). */
+  halt: { index: number | null; kind: HaltKind; detail: string | null } | null;
+  limit_ms: number;
+}
+
+/** 기기 설정 작업을 진행하라는 요청. */
+export type DeviceStep = { step: "start" } | { step: "retry"; index: number } | { step: "recheck"; index: number };
+
+/** 화면이 정한 탈리 한 대의 변경(밝기는 1~100%). */
+export interface DeviceEditInput {
+  address: string;
+  tally_no?: number | null;
+  brightness_percent?: number | null;
+}
+
+/** 탈리 한 대에서 읽은 기기 설정('탈리 설정' 화면). */
+export interface TallyRead {
+  ip: string;
+  tally_no: number | null;
+  brightness: number | null;
+  percent: number | null;
+  read_unix_ms: number | null;
+  last: "ok" | "skipped_program" | "skipped_unknown" | "failed";
+  error: string | null;
+  /** LED 막대가 따르는 LED 1 모드가 초록을 켜지 않는 모드(Program only, On Air)인지. */
+  green_off: boolean;
+  /** 읽은 때 그 주소의 접속 횟수(같은 탈리인지 가리는 근거). */
+  connect_count: number | null;
+  /** 마지막 읽기 시도(last·error) 때 그 주소의 접속 횟수. */
+  attempt_connect_count: number | null;
+}
+
+/** '같은 번호로 두 대 쓰기'에서 확인창으로 본 탈리 한 대(주소와 그때 번호). */
+export interface ApprovedHolder {
+  ip: string;
+  tally_no: number;
+}
+
+/** 바꾼 기록(밝기·번호 백업) 한 줄. */
+export interface EditRecord {
+  id: string;
+  created_unix_ms: number;
+  /** 되돌린 기록(다시 되돌릴 수 없다). */
+  reverted: boolean;
+  entries: {
+    address: string;
+    before: DeviceValues;
+    after: DeviceValues;
+    applied: boolean;
+    /** accepted(탈리가 받았다고 답함) · uncertain(요청이 나갔지만 결과 모름) · not_sent(보내지 않음). */
+    result: "accepted" | "uncertain" | "not_sent";
+  }[];
+  possibly_applied: number;
+}
+
+export interface IdentifyStarted {
+  tally_no: number;
+  same_number: number;
 }
 
 export type MoveState = "pending" | "sending" | "accepted" | "failed" | "rejected";
@@ -349,7 +527,7 @@ export interface RecoveredTally {
   new_ip: string | null;
 }
 
-export type JobKind = "move" | "revert" | "recovery" | "relink";
+export type JobKind = "move" | "revert" | "recovery" | "relink" | "device_edit";
 
 export interface JobView {
   id: number;
@@ -368,6 +546,8 @@ export interface JobView {
   site_revision: number | null;
   /** '이 PC로 연결'을 되돌리는 작업인지. */
   reverts_relink: boolean;
+  /** 기기 설정(밝기·번호) 작업이면 그 진행 상태. '탈리 설정' 화면에서 진행한다. */
+  device_edit?: DeviceRunView | null;
   recovery: {
     guide: RecoveryStep[];
     done: RecoveredTally[];

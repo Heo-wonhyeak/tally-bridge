@@ -127,7 +127,7 @@ export function warningsOf(snapshot: Snapshot, ui: UiView | null, ackedAddrs: st
       id: `dup-${number}`,
       kind: "yellow",
       title: `${camFull(ui, number)} 번호의 탈리가 2대 이상 접속해 있습니다`,
-      body: "같은 번호의 탈리들이 같은 카메라의 불을 켭니다. 의도한 것이 아니면 한 대의 번호를 바꾸세요.",
+      body: "같은 번호의 탈리들이 같은 카메라의 불을 켭니다. 의도한 것이 아니면 '탈리 설정'에서 한 대의 탈리 번호를 바꾸세요.",
       go: "tallies",
       label: "탈리 목록 보기",
     });

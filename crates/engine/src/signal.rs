@@ -55,37 +55,49 @@ pub(crate) struct SignalCtx {
     pub locks: crate::probe::TallyLocks,
 }
 
-/// 이 번호의 탈리가 지금 송출(Program) 중인지.
-fn on_air(mixer: &Mixer, tally_no: Option<u8>) -> bool {
-    let frame = mixer.frame();
-    tally_no
-        .and_then(|no| usize::from(no).checked_sub(1))
-        .and_then(|index| frame.get(index).copied())
-        .is_some_and(|flags| flags & 1 != 0)
+/// 이 탈리에 지금 요청을 보내도 되는지: 탈리 목록의 **지금** 줄과 실제 프레임으로 본다. 접속해 있고, 그 탈리의
+/// 번호일 수 있는 칸(확인한 번호, 번호를 다시 읽는 중이면 마지막으로 알던 번호와 앱이 알려 준 새 번호)이 송출
+/// 중이 아니어야 한다. 시험 신호('불 켜 보기'·'색 진단')는 보지 않는다.
+fn may_request(ctx: &SignalCtx, ip: Ipv4Addr) -> bool {
+    lock(&ctx.server.inner).may_request(ip, &ctx.mixer.frame())
 }
 
 /// 접속 중인 탈리를 한 바퀴 읽는다. 주기가 바뀌면 도중에 멈춘다.
 async fn round(ctx: &SignalCtx) {
-    let targets: Vec<(Ipv4Addr, Option<u8>)> = lock(&ctx.server.inner)
+    let targets: Vec<Ipv4Addr> = lock(&ctx.server.inner)
         .devices
         .iter()
         .filter(|device| device.active_sessions > 0)
-        .map(|device| (device.ip, device.tally_no))
+        .map(|device| device.ip)
         .collect();
-    for (index, (ip, tally_no)) in targets.iter().copied().enumerate() {
+    for (index, ip) in targets.iter().copied().enumerate() {
         if ctx.interval_rx.has_changed().unwrap_or(true) {
             return;
         }
         if index > 0 {
             tokio::time::sleep(ctx.gap).await;
         }
-        if on_air(&ctx.mixer, tally_no) {
-            debug!(%ip, "송출 중인 탈리라 신호 세기 읽기를 건너뜀");
+        // 송출 중인지는 바퀴를 시작할 때가 아니라 요청을 보내기 직전에 본다. 앞 탈리들을 읽는 동안이나 그 탈리의
+        // 요청 잠금을 기다리는 동안 송출이 시작되거나 번호가 새로 확인될 수 있다. 그래서 잠금을 얻은 뒤와 TCP
+        // 연결 뒤 요청을 쓰기 직전에 다시 확인하는 읽기(`probe_tally_guarded`)를 쓴다.
+        if !may_request(ctx, ip) {
+            debug!(%ip, "송출 중이거나 접속이 끊긴 탈리라 신호 세기 읽기를 건너뜀");
             continue;
         }
-        let Some(result) = probe::probe_tally(&ctx.locks, ip, ctx.port, ctx.timeout).await else {
-            debug!(%ip, "다른 요청이 탈리를 쓰고 있어 이번 신호 세기 읽기를 건너뜀");
-            continue;
+        let result = probe::probe_tally_guarded(&ctx.locks, ip, ctx.port, ctx.timeout, || {
+            may_request(ctx, ip)
+        })
+        .await;
+        let result = match result {
+            probe::GuardedProbe::Done(result) => result,
+            probe::GuardedProbe::Busy => {
+                debug!(%ip, "다른 요청이 탈리를 쓰고 있어 이번 신호 세기 읽기를 건너뜀");
+                continue;
+            }
+            probe::GuardedProbe::Skipped => {
+                debug!(%ip, "기다리는 사이 송출이 시작됐거나 접속이 끊겨 신호 세기 읽기를 보내지 않음");
+                continue;
+            }
         };
         if let Some(dbm) = result.signal_dbm {
             lock(&ctx.shared.inner).insert(
@@ -100,8 +112,7 @@ async fn round(ctx: &SignalCtx) {
         }
     }
     // 더는 접속해 있지 않은 탈리의 기록은 지운다.
-    let alive: Vec<Ipv4Addr> = targets.iter().map(|(ip, _)| *ip).collect();
-    lock(&ctx.shared.inner).retain(|ip, _| alive.contains(ip));
+    lock(&ctx.shared.inner).retain(|ip, _| targets.contains(ip));
 }
 
 pub(crate) async fn run(mut ctx: SignalCtx) {
@@ -141,7 +152,7 @@ pub(crate) async fn run(mut ctx: SignalCtx) {
 mod tests {
     use super::*;
     use crate::model::{Mode, ServerState};
-    use crate::tally_server::{BindSpec, DeviceRow};
+    use crate::tally_server::{BindSpec, DeviceRow, NumberState};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::broadcast;
@@ -182,21 +193,18 @@ mod tests {
             inner.socket = ServerState::Listening;
             inner.devices = vec![
                 DeviceRow {
-                    ip: Ipv4Addr::LOCALHOST,
-                    tally_no,
+                    number: tally_no.map(NumberState::known).unwrap_or_default(),
                     active_sessions: 1,
                     connects: 1,
-                    disconnects: 0,
                     last_recv: Some(Instant::now()),
+                    ..DeviceRow::new(Ipv4Addr::LOCALHOST)
                 },
                 // 접속이 끊긴 장치는 읽지 않는다.
                 DeviceRow {
-                    ip: Ipv4Addr::new(127, 0, 0, 9),
-                    tally_no: Some(9),
-                    active_sessions: 0,
+                    number: NumberState::known(9),
                     connects: 1,
                     disconnects: 1,
-                    last_recv: None,
+                    ..DeviceRow::new(Ipv4Addr::new(127, 0, 0, 9))
                 },
             ];
         }
@@ -228,21 +236,96 @@ mod tests {
         assert_eq!(*hits.lock().unwrap(), 1);
     }
 
+    fn set_tlin(ctx: &SignalCtx, tlin: &[u8]) {
+        ctx.mixer.update_upstream(|up| {
+            up.ready = true;
+            up.tlin = tlin.to_vec();
+        });
+    }
+
     #[tokio::test]
     async fn skips_tally_that_is_on_air() {
         let (port, hits) = page_server().await;
         let (ctx, _interval) = context(port, Some(2));
         // 입력 2가 송출 중이면 2번 탈리가 켜진다(항등 매핑, tlin).
-        ctx.mixer.update_upstream(|up| {
-            up.ready = true;
-            up.tlin = vec![0, 1, 0, 0];
-        });
-        assert!(on_air(&ctx.mixer, Some(2)));
-        assert!(!on_air(&ctx.mixer, Some(1)));
-        assert!(!on_air(&ctx.mixer, None));
+        set_tlin(&ctx, &[0, 1, 0, 0]);
+        assert!(!may_request(&ctx, Ipv4Addr::LOCALHOST));
         round(&ctx).await;
         assert!(lock(&ctx.shared.inner).is_empty());
         assert_eq!(*hits.lock().unwrap(), 0, "송출 중인 탈리에 요청이 갔다");
+        // 다른 번호가 송출 중인 것은 상관없다. 접속이 끊긴 탈리에는 보내지 않는다.
+        set_tlin(&ctx, &[1, 0, 0, 0]);
+        assert!(may_request(&ctx, Ipv4Addr::LOCALHOST));
+        assert!(!may_request(&ctx, Ipv4Addr::new(127, 0, 0, 9)));
+    }
+
+    #[tokio::test]
+    async fn skips_tally_being_reread_while_any_number_it_may_have_is_on_air() {
+        // 번호를 다시 읽는 중(번호 '모름')인 탈리는 마지막으로 알던 번호와 앱이 알려 준 새 번호로 본다.
+        let (port, hits) = page_server().await;
+        let (ctx, _interval) = context(port, Some(2));
+        lock(&ctx.server.inner).forget_number(
+            Ipv4Addr::LOCALHOST,
+            Instant::now(),
+            Duration::ZERO,
+            Some(4),
+        );
+        set_tlin(&ctx, &[0, 1, 0, 0]);
+        round(&ctx).await;
+        assert_eq!(
+            *hits.lock().unwrap(),
+            0,
+            "알던 번호(2)가 송출 중인데 요청이 갔다"
+        );
+        set_tlin(&ctx, &[0, 0, 0, 1]);
+        round(&ctx).await;
+        assert_eq!(
+            *hits.lock().unwrap(),
+            0,
+            "앱이 알려 준 새 번호(4)가 송출 중인데 요청이 갔다"
+        );
+        // 송출이 끝나면 읽는다.
+        set_tlin(&ctx, &[0, 0, 0, 0]);
+        round(&ctx).await;
+        assert_eq!(*hits.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn r1_04_program_that_starts_while_waiting_for_the_tally_lock_stops_the_request() {
+        // 바퀴를 시작할 때는 송출이 아니었지만, 그 탈리의 요청 잠금을 기다리는 사이 송출이 시작됐다.
+        let (port, hits) = page_server().await;
+        let (ctx, _interval) = context(port, Some(2));
+        let held = ctx.locks.lock(Ipv4Addr::LOCALHOST).await;
+        let reading = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move { round(&ctx).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!reading.is_finished(), "잠금을 기다리는 중이어야 한다");
+        set_tlin(&ctx, &[0, 1, 0, 0]);
+        drop(held);
+        reading.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*hits.lock().unwrap(), 0, "송출이 시작된 탈리에 요청이 갔다");
+        assert!(lock(&ctx.shared.inner).is_empty());
+
+        // 잠금을 기다리는 사이 다시 읽은 번호가 송출 중인 번호로 확인된 경우도 같다.
+        set_tlin(&ctx, &[1, 0, 0, 0]);
+        let held = ctx.locks.lock(Ipv4Addr::LOCALHOST).await;
+        let reading = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move { round(&ctx).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        lock(&ctx.server.inner).devices[0].number = NumberState::known(1);
+        drop(held);
+        reading.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            *hits.lock().unwrap(),
+            0,
+            "새로 확인된 번호가 송출 중인데 요청이 갔다"
+        );
     }
 
     #[tokio::test]

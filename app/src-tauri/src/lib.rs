@@ -10,6 +10,7 @@
 
 mod commands;
 mod core;
+mod devices;
 mod env;
 mod finder;
 mod fsutil;
@@ -138,6 +139,15 @@ pub fn run() -> ExitCode {
             commands::scan_address,
             commands::start_relink,
             commands::check_arrival,
+            commands::get_tally_settings,
+            commands::read_tally_settings,
+            commands::brightness_scale,
+            commands::tally_edit_history,
+            commands::start_device_edit,
+            commands::run_device_edit,
+            commands::identify_start,
+            commands::identify_all_start,
+            commands::identify_stop,
             commands::dismiss_onboarding,
             commands::qa_flow,
             commands::qa_enabled,

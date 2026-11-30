@@ -52,6 +52,12 @@ pub struct Core {
     pub scan_done: Arc<AtomicUsize>,
     /// 탈리 찾기: 찾을 주소 수.
     pub scan_total: AtomicUsize,
+    /// 탈리 설정: 탈리에서 읽은 밝기·번호(주소별 마지막 값).
+    pub device_reads: crate::devices::DeviceReads,
+    /// 탈리 설정: 지금 읽는 중인지(한 번에 하나).
+    pub reading_settings: AtomicBool,
+    /// 탈리 설정: 엔진에 아직 알리지 못한 번호 변경(펌프가 다시 알린다).
+    pub pending_numbers: crate::devices::PendingNumbers,
     /// 시작할 때 사용자에게 알릴 것.
     pub warnings: Vec<String>,
     /// 종료가 확정됐다.
@@ -188,9 +194,14 @@ impl Core {
             ..MoverOptions::default()
         };
         // 보내기 직전(탈리 잠금을 얻은 뒤 POST 시도마다) 지금의 OS 주소·탈리 서버 바인딩으로 목적지를 다시 확인한다.
+        // 기기 설정(밝기·번호) 작업은 중계 PC 주소를 바꾸지 않으므로, 대신 그 탈리가 지금 송출 중인지 본다.
         let mover = Mover::new(http, backups, options)
             .with_address_prober(probes.tally_prober())
-            .with_destination_guard(crate::finder::live_destination_guard(handle.clone()));
+            .with_destination_guard(crate::devices::destination_guard(
+                handle.clone(),
+                Arc::clone(&jobs),
+                env.sim_routes.clone(),
+            ));
 
         Ok(Core {
             env,
@@ -206,6 +217,9 @@ impl Core {
             scanning: AtomicBool::new(false),
             scan_done: Arc::new(AtomicUsize::new(0)),
             scan_total: AtomicUsize::new(0),
+            device_reads: crate::devices::DeviceReads::default(),
+            reading_settings: AtomicBool::new(false),
+            pending_numbers: crate::devices::PendingNumbers::default(),
             warnings,
             quitting: AtomicBool::new(false),
             quit_dialog_open: AtomicBool::new(false),

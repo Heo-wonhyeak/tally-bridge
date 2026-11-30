@@ -6,6 +6,9 @@
   import { app, type Screen } from "./lib/state.svelte";
   import { warningsOf } from "./lib/warnings";
   import ConfirmDialog from "./components/ConfirmDialog.svelte";
+  import TallyEditDialog from "./components/TallyEditDialog.svelte";
+  import Banner from "./components/Banner.svelte";
+  import TallySettingsView from "./views/TallySettingsView.svelte";
   import MainView from "./views/MainView.svelte";
   import TalliesView from "./views/TalliesView.svelte";
   import MappingView from "./views/MappingView.svelte";
@@ -20,6 +23,7 @@
   const screens: [Screen, string][] = [
     ["main", "메인"],
     ["tallies", "탈리 목록"],
+    ["tally-settings", "탈리 설정"],
     ["mapping", "이름·번호 매핑"],
     ["network", "네트워크"],
     ["link", "PC 두 대 연결"],
@@ -34,6 +38,9 @@
         const flow = await api.qaFlow().catch(() => null);
         if (flow === "ui2") {
           const qa = await import("./qa-ui2");
+          qa.run();
+        } else if (flow === "device") {
+          const qa = await import("./qa-device");
           qa.run();
         } else if (flow === "link-receiver" || flow === "link-sender") {
           const qa = await import("./qa-link");
@@ -114,8 +121,17 @@
       </div>
     </aside>
     <section class="main">
+      {#if app.snapshot.diag?.running}
+        {@const diag = app.snapshot.diag.running}
+        <div data-diag-band>
+          <Banner kind="yellow" title="시험 중: 색 진단({diag.tally_no}번 탈리)">
+            {diag.tally_no}번 탈리에 초록 → 빨강 → 꺼짐을 {diag.interval_ms / 1000}초 간격으로 보내는 중입니다({diag.step}/{diag.count}). 시험 중에는 탈리 불이 실제 송출·프리뷰를 나타내지 않습니다. ATEM이나 보내는 PC에 연결하면 바로 끝납니다.
+          </Banner>
+        </div>
+      {/if}
       {#if app.screen === "main"}<MainView />
       {:else if app.screen === "tallies"}<TalliesView />
+      {:else if app.screen === "tally-settings"}<TallySettingsView />
       {:else if app.screen === "mapping"}<MappingView />
       {:else if app.screen === "network"}<NetworkView />
       {:else if app.screen === "link"}<LinkView />
@@ -125,6 +141,7 @@
     </section>
   </div>
   {#if app.guide && app.screen !== "help"}<GuideOverlay />{/if}
+  <TallyEditDialog />
   <ConfirmDialog />
   {#if app.toast}<div class="toast" role="status">{app.toast}</div>{/if}
 {/if}

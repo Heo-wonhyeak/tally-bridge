@@ -7,6 +7,7 @@
   import { app } from "../../lib/state.svelte";
   import type { EntryView, JobView, StateView } from "../../lib/types";
   import Banner from "../../components/Banner.svelte";
+  import { entryCheck } from "../../lib/tallyEdit";
 
   const MOVE_STEPS = ["대상 고르기", "미리보기", "1대 시험 이동", "도착 확인", "나머지 이동", "결과"];
   const RELINK_STEPS = ["탈리 찾기", "미리보기", "1대 시험 연결", "도착 확인(자동)", "나머지 연결", "결과"];
@@ -222,14 +223,8 @@
     };
   }
 
-  function check(e: EntryView): { tag: string; cls: string; lines: string[] } {
-    if (e.readiness === "read_failed") return { tag: "읽기 실패 — 보낼 수 없음", cls: "err", lines: [e.read_error ?? "현재 설정을 읽지 못했습니다."] };
-    const errors = e.violations.filter((v) => v.error).map((v) => v.message);
-    const warnings = e.violations.filter((v) => !v.error).map((v) => v.message);
-    if (errors.length) return { tag: "오류 — 보낼 수 없음", cls: "err", lines: [...errors, ...warnings] };
-    if (warnings.length) return { tag: "경고", cls: "warn", lines: warnings };
-    return { tag: "문제 없음", cls: "ok", lines: [] };
-  }
+  /** 보내기 전 검사 태그(탈리 설정 작업과 같은 함수, 장소 이동은 '바꿀 것 없음'도 오류로 막는다). */
+  const check = (e: EntryView) => entryCheck(e);
 
   function stateTone(s: StateView): string {
     return s.state === "accepted" ? "ok" : s.state === "failed" || s.state === "rejected" ? "bad" : s.state === "sending" ? "warn" : "idle";

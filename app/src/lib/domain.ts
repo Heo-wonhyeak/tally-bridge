@@ -117,6 +117,9 @@ export function sourceDataPending(snapshot: Snapshot): boolean {
  * - unknown: 아직 판단할 수 없음
  * - none: 없음 */
 export function numberPresence(snapshot: Snapshot, number: number): "here" | "remote" | "unknown" | "none" {
+  // 이 PC가 방금 밝기·번호를 저장해 재시작 중인 탈리의 번호는 다시 붙을 때까지 '없음'으로 단정하지 않는다.
+  if (!remoteMode(snapshot) && devicesFor(snapshot, number).length === 0 && restartingNumbers(snapshot).includes(number))
+    return "unknown";
   if (remoteMode(snapshot)) {
     // 두 대 연결로 보내는 중: 받는 PC들이 알려 준 것만 번호별로 합친다(이 PC에 잘못 붙은 탈리는 접속으로 치지
     // 않는다). 살아 있는 PC가 확인한 번호는 확인됨, 그 밖의 번호는 아직 보고하지 않은 PC·번호를 못 읽은 탈리·
@@ -183,11 +186,23 @@ export function tallyCardStatus(
       : { tone: local ? "warn" : "idle", text: "탈리 없음", why: "", local };
   }
   if (devices.length > 0) return null;
+  if (restartingNumbers(snapshot).includes(number))
+    return { tone: "idle", text: "재시작 중(설정 저장)", why: "방금 밝기·번호를 저장해 탈리가 재시작하는 중입니다. 10~20초 뒤 다시 접속합니다", local: null };
   if (presence === "unknown")
     return { tone: "idle", text: "번호 확인 중", why: "접속한 탈리 중 번호를 아직 읽지 못한 탈리가 있어 이 번호의 접속 여부를 아직 알 수 없습니다", local: null };
   return expected
     ? { tone: "bad", text: "탈리 미접속", why: "있어야 하는 탈리가 접속하지 않았습니다", local: null }
     : { tone: "idle", text: "탈리 없음", why: "", local: null };
+}
+
+/** 방금 밝기·번호를 저장해 재시작 중인 탈리의 번호(바꾸기 전·뒤 모두). 화면이 스냅샷에 덧붙인 값이다. */
+export function restartingNumbers(snapshot: Snapshot): number[] {
+  return snapshot.restarting?.numbers ?? [];
+}
+
+/** 방금 밝기·번호를 저장해 재시작 중인 탈리의 주소. */
+export function restartingIps(snapshot: Snapshot): string[] {
+  return snapshot.restarting?.ips ?? [];
 }
 
 /** 있어야 하는 번호의 접속 요약. 화면(탈리 목록 배너·경고)은 이것 하나로 '모두 접속'을 판단한다:

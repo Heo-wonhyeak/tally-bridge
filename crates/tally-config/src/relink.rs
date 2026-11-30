@@ -12,9 +12,10 @@
 use std::net::Ipv4Addr;
 
 use crate::html::TallyStatus;
-use crate::settings::{field, DesiredAddressing, DesiredNetwork, TallySettings, WifiAuth};
+use crate::settings::{DesiredAddressing, DesiredNetwork, TallySettings};
 use crate::validate::{
-    mask_prefix_len, validate_relay, validate_settings, Rule, ValidationOptions, Violation,
+    judge_relay_as_address_only, mask_prefix_len, validate_as_read, Rule, ValidationOptions,
+    Violation,
 };
 
 /// 읽은 설정에서 `aIP`만 바꾼 새 설정. 비밀번호는 읽은 값(없으면 없음)이다.
@@ -26,10 +27,7 @@ pub(crate) fn relink_settings(current: &TallySettings, relay_ip: Ipv4Addr) -> Ta
 pub(crate) fn relink_desired(current: &TallySettings, relay_ip: Ipv4Addr) -> DesiredNetwork {
     DesiredNetwork {
         wifi_ssid: current.wifi_ssid.clone(),
-        wifi_auth: match &current.wifi_password {
-            Some(password) => WifiAuth::Password(password.clone()),
-            None => WifiAuth::Missing,
-        },
+        wifi_auth: current.read_auth(),
         addressing: if current.static_ip {
             DesiredAddressing::Static {
                 ip: current.tally_ip,
@@ -93,33 +91,17 @@ pub(crate) fn relink_violations(
     check_subnet: bool,
     options: &ValidationOptions,
 ) -> Vec<Violation> {
-    let auth = match &new.wifi_password {
-        Some(password) => WifiAuth::Password(password.clone()),
-        None => WifiAuth::Missing,
-    };
-    let mut out: Vec<Violation> = validate_settings(new, &auth, options)
-        .into_iter()
-        .map(|violation| {
-            // 비밀번호가 없는 이유를 이 작업에 맞게 설명한다.
-            if violation.rule == Rule::W1 && matches!(auth, WifiAuth::Missing) {
-                Violation::error(
-                    Rule::W1,
-                    Some(field::PASSWORD),
-                    "탈리 설정 페이지에서 와이파이 비밀번호를 읽지 못했습니다. 비밀번호 없이 보내면 열린 네트워크로 저장되므로 보내지 않습니다. 브라우저로 탈리 설정 페이지를 열어 비밀번호 칸에 와이파이 비밀번호를 직접 넣고 ATEM switcher IP를 바꿔 저장하세요(도움말 '우회 방법').",
-                )
-            } else {
-                violation
-            }
-        })
-        .collect();
+    // 비밀번호가 없는 이유를 이 작업에 맞게 설명한다.
+    let mut out = validate_as_read(
+        new,
+        options,
+        "탈리 설정 페이지에서 와이파이 비밀번호를 읽지 못했습니다. 비밀번호 없이 보내면 열린 네트워크로 저장되므로 보내지 않습니다. 브라우저로 탈리 설정 페이지를 열어 비밀번호 칸에 와이파이 비밀번호를 직접 넣고 ATEM switcher IP를 바꿔 저장하세요(도움말 '우회 방법').",
+    );
     if !check_subnet {
         // 되돌리기: 그 탈리가 쓰던 원래 중계 PC 주소를 그대로 돌린다. 원래 주소가 다른 네트워크였어도
         // 막지 않도록 공통 검사의 중계 PC 서브넷·게이트웨이 비교(aIP의 N5·N6)를 빼고, 장비에 줄 수 있는
         // 주소인지(0.x·127.x·224~255.x 금지)만 다시 본다.
-        out.retain(|violation| {
-            !(matches!(violation.rule, Rule::N5 | Rule::N6) && violation.field == Some("aIP"))
-        });
-        out.extend(validate_relay(new.relay_ip, None, options));
+        judge_relay_as_address_only(&mut out, new.relay_ip, options);
     }
     if current.relay_ip == new.relay_ip {
         out.push(Violation::error(

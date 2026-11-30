@@ -8,10 +8,12 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use serde::Serialize;
-use tallybridge_engine::Snapshot;
+use serde::{Deserialize, Serialize};
+use tallybridge_engine::{IdentifyStarted, IdentifyStatus, Snapshot, TallyPick};
 use tallybridge_tally_config::{
-    BackupSummary, MoveTarget, PlanKind, RecoverySession, RevertOptions, WifiAuth, SETUP_AP_ADDRESS,
+    brightness_from_percent, BackupRecord, BackupSummary, DeviceEdit, DeviceEditOptions,
+    DeviceEditTarget, MoveTarget, OtherTally, PlanKind, Readiness, RecoverySession, RevertError,
+    RevertOptions, Rule, WifiAuth, SETUP_AP_ADDRESS,
 };
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt as _;
@@ -20,6 +22,7 @@ use tauri_plugin_dialog::DialogExt as _;
 use tauri_plugin_opener::OpenerExt as _;
 
 use crate::core::{AppInfo, Core, UiView};
+use crate::devices::{self, DeviceRun, EditRecordView, RunCtx, SendError, Step, TallyRead};
 use crate::finder::{self, ArrivalWatch, ScanReport, ARRIVAL_LIMIT};
 use crate::jobs::{EntryView, JobBody, JobView, RecoveryJob};
 use crate::probe::{self, CheckReport};
@@ -48,7 +51,7 @@ fn parse_ip(label: &str, value: &str) -> Reply<Ipv4Addr> {
         .map_err(|_| format!("{label}가 IPv4 주소가 아닙니다: \"{}\"", value.trim()))
 }
 
-fn unix_ms_now() -> u64 {
+pub(crate) fn unix_ms_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
@@ -398,33 +401,41 @@ pub async fn start_move(
 /// 세션으로 탈리 한 대를 보내는 **유일한** 곳. 보내기 직전마다 그 항목의 새 중계 PC 주소를 공통 검사
 /// ([`finder::check_destination`])로 다시 확인한다(미리보기 뒤 바인딩·주소·탈리 서버 상태가 바뀌었을 수 있다).
 /// 이 PC로 연결·장소 이동·되돌리기의 시험·일괄(장치마다)·개별 다시 보내기가 모두 여기를 거친다.
+///
+/// 기기 설정 작업(`device`: 밝기·번호 바꾸기와 그 되돌리기)은 중계 PC 주소를 바꾸지 않으므로 이 검사를 하지
+/// 않는다. 그 작업의 보내기 직전 확인(그 탈리가 지금 송출 중인지)은 tally-config가 저장 요청 바로 앞에서
+/// 부르는 [`devices::destination_guard`] 한 곳에서 하고, 거부는 세션 상태(`Failed{DestinationRejected}`)로
+/// 남는다(그래야 번호를 바꾸는 나머지 탈리를 세션이 멈춘다).
 async fn guarded_send(
     handle: &tallybridge_engine::EngineHandle,
     session: &tallybridge_tally_config::MoveSession,
+    device: bool,
     trial: bool,
     index: usize,
-) -> Reply<tallybridge_tally_config::TallyMoveState> {
+) -> Result<tallybridge_tally_config::TallyMoveState, SendError> {
     let plan = session.plan();
     let destination = plan
         .entries()
         .get(index)
         .and_then(|entry| entry.new_settings())
         .map(|settings| settings.relay_ip);
-    if let Some(relay) = destination {
-        finder::check_destination_for(plan.kind(), &handle.snapshot(), relay)?;
+    if let (false, Some(relay)) = (device, destination) {
+        finder::check_destination_for(plan.kind(), &handle.snapshot(), relay)
+            .map_err(SendError::Check)?;
     }
     // 결과 상태를 버리지 않고 돌려준다(보내기 직전 고리의 실제 거부는 Ok 안의 Failed{DestinationRejected}다).
     if trial {
-        session.send_trial(index).await.map_err(text)
+        session.send_trial(index).await.map_err(SendError::Session)
     } else {
-        session.send_one(index).await.map_err(text)
+        session.send_one(index).await.map_err(SendError::Session)
     }
 }
 
 #[tauri::command]
 pub async fn send_trial(core: Shared<'_>, index: usize) -> Reply<JobView> {
-    let job = core.jobs.require()?;
-    let _busy = job.begin()?;
+    // 열린 작업 꺼내기와 '보내는 중' 잡기를 작업 자리 잠금 하나에서 한다(닫힌 작업이 보내지 않는다).
+    let (job, _busy) = core.jobs.begin_current()?;
+    job.ensure_network_job()?;
     let session = job.session()?.clone();
     job.set_trial_index(index);
     if job.kind == PlanKind::Relink {
@@ -432,13 +443,14 @@ pub async fn send_trial(core: Shared<'_>, index: usize) -> Reply<JobView> {
         let watch = ArrivalWatch::begin(&core.handle.snapshot());
         job.with_arrival(|slot| *slot = Some(watch));
     }
-    guarded_send(&core.handle, &session, true, index).await?;
+    guarded_send(&core.handle, &session, false, true, index).await?;
     Ok(job.view())
 }
 
 #[tauri::command]
 pub fn confirm_trial(core: Shared<'_>) -> Reply<JobView> {
     let job = core.jobs.require()?;
+    job.ensure_network_job()?;
     if job.kind == PlanKind::Relink {
         return Err(
             "이 PC로 연결은 탈리가 이 PC에 접속한 것을 확인하면 저절로 다음 단계로 넘어갑니다."
@@ -454,8 +466,9 @@ pub fn confirm_trial(core: Shared<'_>) -> Reply<JobView> {
 /// 다음 탈리로 넘어가고 실패한 탈리는 자동으로 다시 보내지 않는다(세션의 일괄 전송과 같은 규칙).
 #[tauri::command]
 pub async fn send_rest(core: Shared<'_>, run: u64) -> Reply<JobView> {
-    let job = core.jobs.require()?;
-    let _busy = job.begin()?;
+    // 열린 작업 꺼내기와 '보내는 중' 잡기를 작업 자리 잠금 하나에서 한다(닫힌 작업이 보내지 않는다).
+    let (job, _busy) = core.jobs.begin_current()?;
+    job.ensure_network_job()?;
     let session = job.session()?.clone();
     if !session.trial_confirmed() {
         return Err(text(
@@ -476,7 +489,14 @@ pub async fn send_rest(core: Shared<'_>, run: u64) -> Reply<JobView> {
         },
         || job.stop_pending(run),
         core.env.rest_delay(),
-        |index| guarded_send(&core.handle, &session, false, index),
+        |index| {
+            let (handle, session) = (&core.handle, &session);
+            async move {
+                guarded_send(handle, session, false, false, index)
+                    .await
+                    .map_err(String::from)
+            }
+        },
     )
     .await;
     job.finish_rest(run);
@@ -495,10 +515,11 @@ pub fn stop_rest(core: Shared<'_>, run: u64) -> Reply<()> {
 
 #[tauri::command]
 pub async fn send_one(core: Shared<'_>, index: usize) -> Reply<JobView> {
-    let job = core.jobs.require()?;
-    let _busy = job.begin()?;
+    // 열린 작업 꺼내기와 '보내는 중' 잡기를 작업 자리 잠금 하나에서 한다(닫힌 작업이 보내지 않는다).
+    let (job, _busy) = core.jobs.begin_current()?;
+    job.ensure_network_job()?;
     let session = job.session()?.clone();
-    guarded_send(&core.handle, &session, false, index).await?;
+    guarded_send(&core.handle, &session, false, false, index).await?;
     Ok(job.view())
 }
 
@@ -541,6 +562,8 @@ pub async fn start_revert(
     core: Shared<'_>,
     backup_id: String,
     addresses: Option<BTreeMap<usize, String>>,
+    allow_duplicate: Option<bool>,
+    approved: Option<Vec<ApprovedHolder>>,
 ) -> Reply<JobView> {
     let reservation = core.jobs.reserve("되돌리기")?;
     let record = core
@@ -549,7 +572,28 @@ pub async fn start_revert(
         .load(&backup_id)
         .map_err(|e| format!("백업을 읽지 못했습니다: {e}"))?;
     let applied = record.possibly_applied();
-    let overrides = revert::address_overrides(&record, &applied, &addresses.unwrap_or_default())?;
+    let mut addresses = addresses.unwrap_or_default();
+    if record.kind == PlanKind::DeviceEdit {
+        // 기기 설정(밝기·번호)은 주소를 바꾸지 않는다. 고정 IP 탈리는 그때 보낸 그 주소로 되돌린다. DHCP 탈리는
+        // 주소가 바뀌었을 수 있으므로 화면이 확인한 지금 주소가 있어야 한다(없으면 아래에서 막는다).
+        for index in &applied {
+            if let Some(entry) = record.entries.get(*index).filter(|e| e.applied.static_ip) {
+                addresses
+                    .entry(*index)
+                    .or_insert_with(|| entry.address.to_string());
+            }
+        }
+    }
+    let overrides = revert::address_overrides(&record, &applied, &addresses)?;
+    if record.kind == PlanKind::DeviceEdit {
+        device_revert_gate(
+            &core.handle.snapshot(),
+            &record,
+            &applied,
+            &overrides,
+            &core.env.sim_routes,
+        )?;
+    }
     for index in &applied {
         if let Some(entry) = record.entries.get(*index) {
             match overrides.get(index) {
@@ -564,7 +608,9 @@ pub async fn start_revert(
     // 시점(한 번의 스냅샷)에서 읽는다.
     // 이 PC로 연결을 되돌릴 때는 와이파이를 바꾼 적이 없어 지금 탈리에서 읽은 비밀번호를 쓴다
     // (tally-config가 aIP만 원래 값으로 돌린다). 프로필 비밀번호를 찾지 않는다.
-    let ssids: Vec<String> = if record.kind == PlanKind::Relink {
+    // 기기 설정(밝기·번호)을 되돌릴 때도 같다: 그때 바꾼 번호·밝기만 돌리고 비밀번호는 탈리에서 읽는다.
+    let device_edit = record.kind == PlanKind::DeviceEdit;
+    let ssids: Vec<String> = if record.kind == PlanKind::Relink || device_edit {
         Vec::new()
     } else {
         applied
@@ -587,21 +633,64 @@ pub async fn start_revert(
     }
     let entry_auth = revert::entry_auth(&record, &applied, &auth_of_ssid)?;
 
+    // 비밀번호를 찾는 동안 탈리가 다시 접속하거나 송출을 시작했을 수 있다: 설정을 읽기 직전 최신 상태로 다시 본다.
+    let snapshot = core.handle.snapshot();
+    if device_edit {
+        device_revert_gate(
+            &snapshot,
+            &record,
+            &applied,
+            &overrides,
+            &core.env.sim_routes,
+        )?;
+    }
+    if allow_duplicate.unwrap_or(false) {
+        // 같은 번호로 두 대 쓰기는 사용자가 확인한 그 탈리들에만: 그 뒤 같은 번호의 다른 탈리가 생겼으면 다시 묻는다.
+        let targets: Vec<(Vec<Ipv4Addr>, u16)> = applied
+            .iter()
+            .filter_map(|index| {
+                let entry = record.entries.get(*index)?;
+                let ip = overrides.get(index).copied().unwrap_or(entry.address);
+                Some((
+                    finder::same_tally_addresses(ip, &core.env.sim_routes),
+                    entry.original.tally_no,
+                ))
+            })
+            .collect();
+        approved_holders_only(&snapshot, &targets, approved.as_deref().unwrap_or_default())?;
+    }
+    let preview_others = other_tallies(&snapshot);
     let options = RevertOptions {
         entry_auth,
         address_overrides: overrides,
+        // 번호를 되돌리면 되돌린 뒤 번호가 지금 접속한 다른 탈리와 겹치는지 본다(접속 목록 전체를 넘긴다).
+        other_tallies: preview_others.clone(),
+        // 같은 번호로 두 대 쓰기는 사용자가 화면에서 고른 경우에만.
+        allow_duplicate_numbers: allow_duplicate.unwrap_or(false),
         ..RevertOptions::default()
     };
     let plan = core
         .mover
         .prepare_revert(&record, &options)
         .await
-        .map_err(text)?;
+        .map_err(revert_error_text)?;
     let entries = EntryView::from_plan_entries(&plan);
+    let (reservation, label) = if device_edit {
+        (
+            reservation.with_device_run(DeviceRun::new(
+                true,
+                plan.entries().len(),
+                others_pairs(&preview_others),
+            )),
+            "밝기·번호 되돌리기".to_string(),
+        )
+    } else {
+        (reservation, format!("되돌리기: {}", record.label))
+    };
     let session = core.mover.start(plan);
     let job = reservation.commit(
         PlanKind::Revert,
-        format!("되돌리기: {}", record.label),
+        label,
         None,
         JobBody::Session { session, entries },
     );
@@ -634,8 +723,7 @@ pub async fn start_recovery(core: Shared<'_>, site_id: String) -> Reply<JobView>
 
 #[tauri::command]
 pub async fn recovery_read(core: Shared<'_>, expected_tally_no: Option<u16>) -> Reply<JobView> {
-    let job = core.jobs.require()?;
-    let _busy = job.begin()?;
+    let (job, _busy) = core.jobs.begin_current()?;
     let recovery = job.recovery()?;
     let plan = recovery.session.read_current(expected_tally_no).await;
     recovery.set_preview(plan);
@@ -644,8 +732,7 @@ pub async fn recovery_read(core: Shared<'_>, expected_tally_no: Option<u16>) -> 
 
 #[tauri::command]
 pub async fn recovery_send(core: Shared<'_>) -> Reply<JobView> {
-    let job = core.jobs.require()?;
-    let _busy = job.begin()?;
+    let (job, _busy) = core.jobs.begin_current()?;
     let recovery = job.recovery()?;
     let plan = recovery
         .take_preview()
@@ -952,6 +1039,499 @@ pub fn check_arrival(core: Shared<'_>, restart: bool) -> Reply<ArrivalView> {
     })
 }
 
+// ───────────────────────── 탈리 설정(밝기·번호)·불 켜 보기 ─────────────────────────
+
+/// 지금 접속 중인 탈리 전부(번호를 아는 것)의 주소와 번호. 번호 중복 검사에 넘긴다. 계획의 대상을 빼지 않는다
+/// (tally-config가 대상과 같은 주소의 항목을 알아서 다룬다).
+fn other_tallies(snapshot: &Snapshot) -> Vec<OtherTally> {
+    connected_tallies(snapshot)
+        .into_iter()
+        .filter_map(|(address, tally_no)| {
+            tally_no.map(|tally_no| OtherTally {
+                address,
+                tally_no: u16::from(tally_no),
+            })
+        })
+        .collect()
+}
+
+/// 밝기·번호 되돌리기를 시작해도 되는지: 대상마다 그 주소로 지금 접속해 있고, 번호가 확인됐고, 송출 중이 아니어야
+/// 한다(확실하지 않으면 설정을 읽지도 않는다). 시작할 때와, 설정을 읽기 직전 최신 스냅샷에서 두 번 본다.
+fn device_revert_gate(
+    snapshot: &Snapshot,
+    record: &BackupRecord,
+    applied: &[usize],
+    overrides: &BTreeMap<usize, Ipv4Addr>,
+    sim_routes: &HashMap<Ipv4Addr, u16>,
+) -> Reply<()> {
+    for index in applied {
+        let (Some(entry), Some(ip)) = (record.entries.get(*index), overrides.get(index)) else {
+            continue;
+        };
+        let aliases = finder::same_tally_addresses(*ip, sim_routes);
+        let rows: Vec<_> = snapshot
+            .server
+            .devices
+            .iter()
+            .filter(|d| d.active_sessions > 0 && aliases.contains(&d.ip))
+            .collect();
+        if rows.is_empty() {
+            return Err(format!(
+                "{}번 탈리({ip})가 지금 이 PC에 접속해 있지 않아 되돌릴 수 없습니다. 접속한 뒤 다시 하세요. 아무것도 보내지 않았습니다.",
+                entry.applied.tally_no
+            ));
+        }
+        // 번호를 모르면 송출 중인지 알 수 없다: 설정을 읽지도 않는다.
+        if rows.iter().any(|d| d.tally_no.is_none()) {
+            return Err(format!(
+                "{}번 탈리({ip})의 번호를 확인하는 중이라 되돌리지 않았습니다. 번호가 보인 뒤 다시 하세요. 아무것도 보내지 않았습니다.",
+                entry.applied.tally_no
+            ));
+        }
+        if devices::on_program(
+            snapshot,
+            &aliases,
+            &[entry.original.tally_no, entry.applied.tally_no],
+        ) {
+            return Err(format!(
+                "{}번 탈리({ip})는 지금 송출 중이라 되돌릴 수 없습니다. 송출이 끝난 뒤 하세요. 아무것도 보내지 않았습니다.",
+                entry.applied.tally_no
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// '같은 번호로 두 대 쓰기'에서 사용자가 확인창으로 본 탈리 한 대(주소와 그때 번호).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApprovedHolder {
+    pub ip: String,
+    pub tally_no: u16,
+}
+
+/// '같은 번호로 두 대 쓰기'를 고른 때 확인한 (주소, 번호) 쌍(`approved`) 밖에서 대상의 새 번호를 쓰는 탈리가 있으면
+/// 오류. 같은 주소라도 번호가 바뀌었으면 확인한 것이 아니다. `targets`는 대상마다 (같은 기기로 볼 주소들, 바꾼 뒤
+/// 번호)다. 번호를 모르는 대상 밖 탈리도 확실하지 않으므로 막는다.
+fn approved_holders_only(
+    snapshot: &Snapshot,
+    targets: &[(Vec<Ipv4Addr>, u16)],
+    approved: &[ApprovedHolder],
+) -> Reply<()> {
+    let inside = |ip: &Ipv4Addr| targets.iter().any(|(aliases, _)| aliases.contains(ip));
+    for device in snapshot
+        .server
+        .devices
+        .iter()
+        .filter(|d| d.active_sessions > 0 && !inside(&d.ip))
+    {
+        let Some(number) = device.tally_no.map(u16::from) else {
+            return Err(format!(
+                "번호를 아직 모르는 탈리({})가 접속해 있어 같은 번호로 두 대 쓰기를 진행하지 않았습니다. 번호가 보인 뒤 다시 하세요.",
+                device.ip
+            ));
+        };
+        let shared = targets.iter().any(|(_, to)| *to == number);
+        let seen = approved
+            .iter()
+            .any(|h| h.tally_no == number && h.ip.trim() == device.ip.to_string());
+        if shared && !seen {
+            return Err(format!(
+                "확인한 뒤 다른 탈리({})가 {number}번으로 접속했습니다. 같은 번호로 쓸 탈리를 다시 확인하세요. 아무것도 보내지 않았습니다.",
+                device.ip
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 미리보기 때 접속해 있던 탈리(주소, 번호) 목록(보내기 직전 확인용).
+fn others_pairs(others: &[OtherTally]) -> Vec<(Ipv4Addr, u16)> {
+    others
+        .iter()
+        .map(|other| (other.address, other.tally_no))
+        .collect()
+}
+
+/// 되돌리기를 시작하지 못한 이유를 쉬운 말로.
+fn revert_error_text(error: RevertError) -> String {
+    match error {
+        RevertError::DeviceEditRevert => {
+            "이 기록은 밝기·번호를 되돌린 기록이라 다시 되돌릴 수 없습니다. 밝기·번호를 다시 바꾸려면 '탈리 설정' 화면에서 새로 바꾸세요. 아무것도 보내지 않았습니다."
+                .to_string()
+        }
+        RevertError::NotApplied { .. } => {
+            "이 기록에서 그 탈리에는 아무것도 보내지 않았습니다. 그 탈리의 밝기·번호는 이 작업이 바꾼 것이 아니라 되돌릴 것이 없습니다."
+                .to_string()
+        }
+        RevertError::NothingToRevert => {
+            "이 기록에서 설정이 바뀐 탈리가 없어 되돌릴 것이 없습니다.".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// 읽는 중 표시. 버리면 풀린다.
+struct ReadingGuard<'a>(&'a Core);
+
+impl Drop for ReadingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.reading_settings.store(false, Ordering::SeqCst);
+    }
+}
+
+/// 보관해 둔 탈리 설정(밝기)을 돌려준다. 탈리에 아무것도 보내지 않는다.
+#[tauri::command]
+pub fn get_tally_settings(core: Shared<'_>) -> Reply<Vec<TallyRead>> {
+    Ok(core.device_reads.view(&core.handle.snapshot()))
+}
+
+/// 접속한 탈리의 설정 페이지를 한 대씩 읽어 밝기를 보관한다(`addresses`가 없으면 접속한 탈리 전부).
+/// 송출 중인 탈리와 번호를 아직 모르는 탈리는 읽지 않는다. 사용자가 화면을 열거나 '다시 읽기'를 누를 때만 부른다.
+#[tauri::command]
+pub async fn read_tally_settings(
+    core: Shared<'_>,
+    addresses: Option<Vec<String>>,
+) -> Reply<Vec<TallyRead>> {
+    if core.jobs.current().is_some_and(|job| job.is_busy()) {
+        return Err(
+            "탈리로 설정을 보내는 중에는 읽지 않습니다. 끝난 뒤 '다시 읽기'를 누르세요.".into(),
+        );
+    }
+    core.reading_settings
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .map_err(|_| "이미 탈리 설정을 읽는 중입니다. 끝날 때까지 기다리세요.".to_string())?;
+    let _reading = ReadingGuard(&core);
+    let snapshot = core.handle.snapshot();
+    let targets: Vec<Ipv4Addr> = match addresses {
+        Some(list) => list
+            .iter()
+            .map(|address| parse_ip("탈리 주소", address))
+            .collect::<Reply<_>>()?,
+        None => connected_tallies(&snapshot)
+            .into_iter()
+            .map(|(ip, _)| ip)
+            .collect(),
+    };
+    for ip in targets {
+        if let Err(reason) = guard_address(&core, ip) {
+            let count = snapshot
+                .server
+                .devices
+                .iter()
+                .find(|d| d.ip == ip)
+                .map(|d| d.connect_count);
+            core.device_reads
+                .note(ip, devices::ReadOutcome::Failed, Some(reason), count);
+            continue;
+        }
+        devices::read_one(
+            &core.handle,
+            &core.mover,
+            &core.device_reads,
+            &core.env.sim_routes,
+            ip,
+        )
+        .await;
+    }
+    Ok(core.device_reads.view(&core.handle.snapshot()))
+}
+
+/// 밝기 %(1~100) → 탈리에 들어가는 값(1~255) 표. 화면은 배터리 예상 계산에 이 표만 쓴다(변환 규칙은
+/// tally-config의 `brightness_from_percent` 한 곳에 있다). 0번째가 1%다.
+#[tauri::command]
+pub fn brightness_scale() -> Reply<Vec<u8>> {
+    (1..=100u8)
+        .map(|percent| brightness_from_percent(percent).map_err(|violation| violation.message))
+        .collect()
+}
+
+/// 바꾼 기록: 밝기·번호를 바꾼(또는 되돌린) 백업 전부. 최근 것부터(화면이 나눠 보인다). '탈리 장소 이동'의
+/// 백업 목록도 이 목록 전체로 기기 설정 기록을 가린다.
+#[tauri::command]
+pub async fn tally_edit_history(core: Shared<'_>) -> Reply<Vec<EditRecordView>> {
+    let backups = core.mover.backups().clone();
+    blocking(move || {
+        let mut summaries = backups
+            .list()
+            .map_err(|e| format!("바꾼 기록을 읽지 못했습니다: {e}"))?;
+        summaries.retain(|summary| matches!(summary.kind, PlanKind::DeviceEdit | PlanKind::Revert));
+        summaries.sort_by_key(|summary| std::cmp::Reverse(summary.created_unix_ms));
+        let mut records = Vec::new();
+        for summary in summaries {
+            // 읽지 못하는 파일 하나 때문에 목록 전체를 버리지 않는다.
+            let Ok(record) = backups.load(&summary.id) else {
+                continue;
+            };
+            if let Some(view) = devices::edit_record(&record) {
+                records.push(view);
+            }
+        }
+        Ok(records)
+    })
+    .await
+}
+
+/// 화면이 정한 탈리 한 대의 변경.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeviceEditInput {
+    /// 탈리 주소(이 PC에 접속한 주소).
+    pub address: String,
+    /// 새 탈리 번호(바꾸지 않으면 없음).
+    #[serde(default)]
+    pub tally_no: Option<u16>,
+    /// 새 LED 막대 밝기 %(1~100, 바꾸지 않으면 없음).
+    #[serde(default)]
+    pub brightness_percent: Option<u8>,
+}
+
+/// 작업 이름(화면 제목). 무엇을 바꾸는지 그대로 적는다.
+fn device_edit_label(targets: &[DeviceEditTarget]) -> String {
+    let renumbers: Vec<(u16, u16)> = targets
+        .iter()
+        .filter_map(|target| Some((target.target.expected_tally_no?, target.edit.tally_no?)))
+        .collect();
+    let dims = targets
+        .iter()
+        .filter(|target| target.edit.neopixel_brightness.is_some())
+        .count();
+    match (renumbers.as_slice(), dims) {
+        ([], _) if targets.len() == 1 => "밝기 바꾸기".to_string(),
+        ([], _) => format!("밝기 바꾸기({}대)", targets.len()),
+        ([(from, to)], 0) => format!("탈리 번호 바꾸기: {from}번 → {to}번"),
+        ([(a, b), (c, d)], 0) if a == d && b == c => format!("탈리 번호 맞바꾸기: {a}번 ↔ {b}번"),
+        (many, 0) => format!("탈리 번호 바꾸기({}대)", many.len()),
+        _ => "밝기·번호 바꾸기".to_string(),
+    }
+}
+
+/// 접속한 탈리의 밝기·번호를 바꾸는 미리보기를 만든다(탈리 설정을 다시 읽기만 한다).
+///
+/// 지금 **송출 중인 탈리는 받지 않는다**(저장하면 그 탈리가 재시작해 송출 표시가 꺼진다). 프리뷰 중인 탈리는
+/// 받고, 화면이 저장 확인창에서 알린다. 미리보기 뒤 송출 중이 된 탈리는 보내기 직전 확인이 건너뛴다.
+/// `allow_duplicate`는 같은 카메라에 탈리 두 대를 다는 것임을 사용자가 고른 경우에만 켠다.
+#[tauri::command]
+pub async fn start_device_edit(
+    core: Shared<'_>,
+    edits: Vec<DeviceEditInput>,
+    allow_duplicate: bool,
+    approved: Option<Vec<ApprovedHolder>>,
+) -> Reply<JobView> {
+    if edits.is_empty() {
+        return Err("바꿀 탈리를 하나 이상 고르세요.".into());
+    }
+    let reservation = core.jobs.reserve("밝기·번호 바꾸기")?;
+    let snapshot = core.handle.snapshot();
+    let connected = connected_tallies(&snapshot);
+    let mut targets: Vec<DeviceEditTarget> = Vec::with_capacity(edits.len());
+    for input in &edits {
+        let ip = parse_ip("탈리 주소", &input.address)?;
+        if targets.iter().any(|target| target.target.address == ip) {
+            return Err(format!("{ip} 탈리를 두 번 골랐습니다. 한 번만 고르세요."));
+        }
+        let tally_no = connected
+            .iter()
+            .find(|(address, _)| *address == ip)
+            .map(|(_, no)| *no)
+            .ok_or_else(|| {
+                format!("{ip} 탈리는 지금 접속해 있지 않습니다. 접속한 뒤 다시 하세요.")
+            })?
+            .ok_or_else(|| {
+                format!("{ip} 탈리는 번호를 확인하는 중입니다. 번호가 보인 뒤 다시 하세요.")
+            })?;
+        let aliases = finder::same_tally_addresses(ip, &core.env.sim_routes);
+        if devices::on_program(&snapshot, &aliases, &[]) {
+            return Err(format!(
+                "{tally_no}번 탈리({ip})는 지금 송출 중이라 바꿀 수 없습니다. 저장하면 탈리가 재시작해 송출 표시가 꺼집니다. 송출이 끝난 뒤 하세요."
+            ));
+        }
+        guard_address(&core, ip)?;
+        let neopixel_brightness = input
+            .brightness_percent
+            .map(brightness_from_percent)
+            .transpose()
+            .map_err(|violation| violation.message)?;
+        targets.push(DeviceEditTarget {
+            target: MoveTarget {
+                address: ip,
+                expected_tally_no: Some(u16::from(tally_no)),
+            },
+            edit: DeviceEdit {
+                tally_no: input.tally_no,
+                neopixel_brightness,
+            },
+        });
+    }
+    // 읽기 직전에 다시 본다(위 검사와 주소 확인 사이에 송출이 바뀌었을 수 있다). 여러 대를 차례로 읽는 동안의
+    // 변화는 tally-config의 읽기 안이라 여기서 끼어들 수 없다(쓰기는 보내기 직전 확인이 다시 막는다).
+    let snapshot = core.handle.snapshot();
+    for target in &targets {
+        let aliases = finder::same_tally_addresses(target.target.address, &core.env.sim_routes);
+        if devices::on_program(&snapshot, &aliases, &[]) {
+            return Err(format!(
+                "{} 탈리가 방금 송출 중이 되어 읽지 않았습니다. 송출이 끝난 뒤 다시 하세요.",
+                target.target.address
+            ));
+        }
+    }
+    if allow_duplicate {
+        let changed: Vec<(Vec<Ipv4Addr>, u16)> = targets
+            .iter()
+            .filter_map(|target| {
+                Some((
+                    finder::same_tally_addresses(target.target.address, &core.env.sim_routes),
+                    target.edit.tally_no?,
+                ))
+            })
+            .collect();
+        approved_holders_only(&snapshot, &changed, approved.as_deref().unwrap_or_default())?;
+    }
+    let options = DeviceEditOptions {
+        other_tallies: other_tallies(&snapshot),
+        allow_duplicate_numbers: allow_duplicate,
+    };
+    let preview_others = others_pairs(&options.other_tallies);
+    let plan = core.mover.prepare_device_edit(&targets, &options).await;
+    let entries = EntryView::from_plan_entries(&plan);
+    let reservation =
+        reservation.with_device_run(DeviceRun::new(false, plan.entries().len(), preview_others));
+    let session = core.mover.start(plan);
+    let job = reservation.commit(
+        PlanKind::DeviceEdit,
+        device_edit_label(&targets),
+        None,
+        JobBody::Session { session, entries },
+    );
+    Ok(job.view())
+}
+
+/// 기기 설정 작업을 진행하라는 요청.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum DeviceStep {
+    /// 대기 중인 탈리를 순서대로 보낸다.
+    Start,
+    /// 실패한(또는 송출 중이라 건너뛴) 탈리 한 대를 다시 보내고, 되면 나머지를 이어서 보낸다.
+    Retry {
+        /// 계획 안의 순번.
+        index: usize,
+    },
+    /// 수락된 탈리 한 대의 다시 접속·값 확인을 다시 하고, 되면 나머지를 이어서 보낸다.
+    Recheck {
+        /// 계획 안의 순번.
+        index: usize,
+    },
+}
+
+/// 이 미리보기로 보내도 되는지. 오류가 하나라도 있으면 전체를 막는다(다른 작업과 같은 규칙). 다만 "바꿀 것이
+/// 없다"(TARGET)만 걸린 탈리는 보내지 않을 뿐이라 막지 않는다(이미 그 값인 탈리, 되돌릴 것이 없는 탈리).
+fn device_plan_gate(plan: &tallybridge_tally_config::MovePlan) -> Reply<()> {
+    let nothing_to_change = |entry: &tallybridge_tally_config::PlanEntry| {
+        entry.readiness() == Readiness::Rejected
+            && entry
+                .violations()
+                .iter()
+                .filter(|violation| violation.is_error())
+                .all(|violation| violation.rule == Rule::Target)
+    };
+    if plan
+        .entries()
+        .iter()
+        .any(|entry| entry.readiness() != Readiness::Ready && !nothing_to_change(entry))
+    {
+        return Err(
+            "검사에서 오류가 나온 탈리가 있어 한 대도 보내지 않았습니다. 오류를 해결하거나 작업을 닫고 그 탈리를 빼고 다시 하세요."
+                .into(),
+        );
+    }
+    if plan.ready_count() == 0 {
+        return Err("보낼 탈리가 없습니다(모두 이미 그 값입니다).".into());
+    }
+    Ok(())
+}
+
+/// 기기 설정 작업(밝기·번호 바꾸기와 그 되돌리기)을 진행한다: 한 대를 보내고, 그 탈리가 다시 접속해 바꾼 값이
+/// 확인된 뒤 다음 탈리로 간다([`devices::drive`]). 한 대가 실패하거나 다시 접속하지 않으면 멈추고 돌아온다
+/// (화면이 계속할지 묻는다). 멈추기는 일괄 전송과 같은 실행 번호(`stop_rest(run)`)로 한다. 보내기는 모두
+/// [`guarded_send`]를 거친다.
+#[tauri::command]
+pub async fn run_device_edit(core: Shared<'_>, run: u64, step: DeviceStep) -> Reply<JobView> {
+    // 열린 작업을 꺼내는 것과 '보내는 중'을 잡는 것을 작업 자리 잠금 하나 안에서 한다(그 사이에 닫힌 작업이
+    // 보내지 않는다).
+    let (job, _busy) = core.jobs.begin_current()?;
+    let progress = job
+        .device_run()
+        .ok_or_else(|| "밝기·번호를 바꾸는 작업이 열려 있지 않습니다.".to_string())?;
+    let session = job.session()?.clone();
+    device_plan_gate(session.plan())?;
+    job.begin_rest(run);
+    let ctx = RunCtx {
+        handle: &core.handle,
+        mover: &core.mover,
+        session: &session,
+        run: progress,
+        reads: &core.device_reads,
+        pending_numbers: &core.pending_numbers,
+        sim_routes: &core.env.sim_routes,
+        pace: core.env.rest_delay(),
+        poll: std::time::Duration::from_millis(300),
+        reread_gap: std::time::Duration::from_millis(1500),
+    };
+    let step = match step {
+        DeviceStep::Start => Step::Start,
+        DeviceStep::Retry { index } => Step::Retry(index),
+        DeviceStep::Recheck { index } => Step::Recheck(index),
+    };
+    devices::drive(&ctx, step, &|| job.stop_pending(run), |trial, index| {
+        guarded_send(&core.handle, &session, true, trial, index)
+    })
+    .await;
+    job.finish_rest(run);
+    Ok(job.view())
+}
+
+/// 불 켜 보기: 그 탈리의 번호 칸에 초록(프리뷰)만 0.4초씩 5번 깜빡인다. 엔진이 명령 잠금과 탈리 목록 잠금
+/// 안에서 번호·송출·프리뷰를 다시 보고, 번호를 모르거나 송출·프리뷰 중이면 시작하지 않는다.
+#[tauri::command]
+pub fn identify_start(core: Shared<'_>, address: String) -> Reply<IdentifyStarted> {
+    let ip = parse_ip("탈리 주소", &address)?;
+    core.handle.identify_start(TallyPick::Ip(ip)).map_err(text)
+}
+
+/// 차례로 모두 켜 보기: 접속한 탈리의 번호를 순서대로 하나씩 깜빡인다.
+#[tauri::command]
+pub fn identify_all_start(core: Shared<'_>, numbers: Vec<u8>) -> Reply<IdentifyStatus> {
+    // 화면이 확인창에 보인 번호(켜 볼 수 있는 번호)만 차례로 켠다.
+    if numbers.is_empty() {
+        return Err("켜 볼 수 있는 번호가 없습니다.".into());
+    }
+    // 확인한 뒤 그 번호의 탈리가 모두 끊겼으면 빈 칸을 켰다고 보이지 않게 시작하지 않는다.
+    let snapshot = core.handle.snapshot();
+    let gone: Vec<String> = numbers
+        .iter()
+        .filter(|number| {
+            !snapshot
+                .server
+                .devices
+                .iter()
+                .any(|d| d.active_sessions > 0 && d.tally_no == Some(**number))
+        })
+        .map(|number| format!("{number}번"))
+        .collect();
+    if !gone.is_empty() {
+        return Err(format!(
+            "확인한 뒤 {} 탈리가 접속해 있지 않아 시작하지 않았습니다. 다시 누르세요.",
+            gone.join("·")
+        ));
+    }
+    core.handle.identify_all_start(Some(&numbers)).map_err(text)
+}
+
+/// 불 켜 보기(차례로 모두 포함)를 멈춘다. 멈춘 것이 있었으면 참.
+#[tauri::command]
+pub fn identify_stop(core: Shared<'_>) -> Reply<bool> {
+    Ok(core.handle.identify_stop())
+}
+
 // ───────────────────────── 도움말 ─────────────────────────
 
 /// 첫 실행 안내('처음 시작하기' 권유)를 다시 띄우지 않는다.
@@ -1060,6 +1640,30 @@ mod tests {
         ("scan_tallies", "탈리 찾기(읽기만)"),
         ("scan_address", "주소 확인(읽기만)"),
         ("check_arrival", "열린 작업의 도착 확인(읽기)"),
+        ("get_tally_settings", "읽기(보관한 값)"),
+        (
+            "read_tally_settings",
+            "탈리 설정 읽기(읽기만, 송출 중인 탈리는 건너뜀)",
+        ),
+        ("brightness_scale", "읽기(밝기 % → 값 표)"),
+        ("tally_edit_history", "읽기(밝기·번호 백업 목록)"),
+        (
+            "start_device_edit",
+            "작업 시작: 송출 중 탈리 거부 + 미리보기·확인 단계 + 탈리마다 보내기 직전 송출 확인",
+        ),
+        (
+            "run_device_edit",
+            "열린 작업의 계획(작업 슬롯·busy) + 실행 번호 + 탈리마다 보내기 직전 송출 확인",
+        ),
+        (
+            "identify_start",
+            "탈리 주소로 지정: 엔진이 잠금 안에서 번호·송출·프리뷰를 다시 확인",
+        ),
+        (
+            "identify_all_start",
+            "엔진이 차례마다 송출·프리뷰를 다시 확인",
+        ),
+        ("identify_stop", "시험 신호 멈춤(실제 값으로 돌아감)"),
         ("dismiss_onboarding", "첫 실행 안내 닫기(화면 설정)"),
         ("qa_enabled", "개발용"),
         ("qa_flow", "개발용"),
@@ -1122,5 +1726,37 @@ mod tests {
                 "없는 명령: {exception}"
             );
         }
+    }
+
+    #[test]
+    fn duplicate_approval_is_for_the_exact_tally_and_number_seen() {
+        use super::{approved_holders_only, ApprovedHolder};
+        use crate::devices::tests::{device, engine};
+        use std::net::Ipv4Addr;
+        let engine = engine();
+        let mut snap = engine.handle().snapshot();
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        // 3↔4 되돌리기(.53→3, .54→4). 확인창에서 C(.60)가 3번인 것을 보고 승인했다.
+        let targets = vec![(vec![ip("192.168.0.53")], 3), (vec![ip("192.168.0.54")], 4)];
+        let approved = vec![ApprovedHolder {
+            ip: "192.168.0.60".into(),
+            tally_no: 3,
+        }];
+        snap.server.devices = vec![device("192.168.0.60", Some(3), 1)];
+        assert!(approved_holders_only(&snap, &targets, &approved).is_ok());
+        // 같은 주소의 C가 4번(역시 목표 번호)으로 바뀌었다: 확인한 것이 아니다(R1-29).
+        snap.server.devices = vec![device("192.168.0.60", Some(4), 1)];
+        assert!(approved_holders_only(&snap, &targets, &approved)
+            .unwrap_err()
+            .contains("다시 확인"));
+        // 다른 3번이 새로 접속했다.
+        snap.server.devices = vec![
+            device("192.168.0.60", Some(3), 1),
+            device("192.168.0.61", Some(3), 1),
+        ];
+        assert!(approved_holders_only(&snap, &targets, &approved).is_err());
+        // 번호를 모르는 바깥 탈리가 있으면 진행하지 않는다.
+        snap.server.devices = vec![device("192.168.0.61", None, 1)];
+        assert!(approved_holders_only(&snap, &targets, &approved).is_err());
     }
 }

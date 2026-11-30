@@ -28,7 +28,7 @@ pub struct RevertTarget {
     pub original_ssid: String,
     /// 비밀번호를 가져올 장소 프로필 이름(없으면 백업에 저장된 값을 쓴다).
     pub password_from: Option<String>,
-    /// 비밀번호를 지금 탈리에서 읽은 값으로 쓰는지(이 PC로 연결을 되돌릴 때: 와이파이를 바꾼 적이 없다).
+    /// 비밀번호를 지금 탈리에서 읽은 값으로 쓰는지(이 PC로 연결·밝기·번호를 되돌릴 때: 와이파이를 바꾼 적이 없다).
     pub password_from_tally: bool,
     /// 고정 IP로 옮겼으면 그 주소(그리로 간다).
     pub moved_ip: Option<Ipv4Addr>,
@@ -44,14 +44,27 @@ pub fn targets(
     sites: &[SiteView],
     connected: &[(Ipv4Addr, Option<u8>)],
 ) -> Vec<RevertTarget> {
-    let relink = record.kind == PlanKind::Relink;
+    // 이 PC로 연결과 기기 설정(밝기·번호) 백업은 와이파이를 바꾼 적이 없다: 비밀번호는 탈리에서 읽는다.
+    let device_edit = record.kind == PlanKind::DeviceEdit;
+    let relink = record.kind == PlanKind::Relink || device_edit;
     record
         .possibly_applied()
         .into_iter()
         .filter_map(|index| record.entries.get(index).map(|entry| (index, entry)))
         .map(|(index, entry)| {
-            let tally_no = entry.original.tally_no;
-            let moved_ip = entry.applied.static_ip.then_some(entry.applied.tally_ip);
+            // 기기 설정 백업은 번호를 바꿨을 수 있다. 지금 그 탈리는 바꾼 뒤 번호다.
+            let tally_no = if device_edit {
+                entry.applied.tally_no
+            } else {
+                entry.original.tally_no
+            };
+            // 기기 설정은 주소를 바꾸지 않는다. 고정 IP 탈리는 그때 보낸 주소로 되돌린다(앱이 그 주소를 넣는다).
+            // DHCP 탈리는 주소가 바뀌었을 수 있어 지금 주소를 확인받는다(아래 제안은 같은 번호가 하나뿐일 때만).
+            let moved_ip = if device_edit {
+                entry.applied.static_ip.then_some(entry.address)
+            } else {
+                entry.applied.static_ip.then_some(entry.applied.tally_ip)
+            };
             let matches: Vec<Ipv4Addr> = connected
                 .iter()
                 .filter(|(_, no)| no.map(u16::from) == Some(tally_no))
@@ -283,6 +296,38 @@ mod tests {
             (ip("192.168.50.102"), Some(2)),
         ];
         assert_eq!(targets(&record, &[], &twice)[1].suggested_ip, None);
+    }
+
+    #[test]
+    fn device_edit_reverts_at_the_address_it_was_sent_to_with_the_tallys_own_password() {
+        // 3번(DHCP)의 밝기를 바꾸고 번호를 4번으로 바꾼 기록. 주소는 바꾸지 않았다.
+        let mut original = settings(3, "VisionHall-AP", false, "0.0.0.0");
+        original.neopixel_brightness = 128;
+        let mut applied = original.clone();
+        applied.tally_no = 4;
+        applied.neopixel_brightness = 64;
+        let mut record = record(vec![(original, applied)]);
+        record.kind = PlanKind::DeviceEdit;
+        record.entries[0].address = ip("192.168.0.53");
+        // DHCP: 주소가 바뀌었을 수 있으므로 지금 주소를 확인받는다. 바꾼 뒤 번호(4번)로 접속한 탈리가 하나면 제안한다.
+        let rows = targets(&record, &[], &[(ip("192.168.0.77"), Some(4))]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tally_no, 4);
+        assert_eq!(rows[0].moved_ip, None);
+        assert!(rows[0].needs_address);
+        assert_eq!(rows[0].suggested_ip, Some(ip("192.168.0.77")));
+        // 같은 번호가 둘이면 모호하다: 제안하지 않는다(옛 주소를 쓰지 않는다).
+        let twice = [(ip("192.168.0.53"), Some(4)), (ip("192.168.0.77"), Some(4))];
+        assert_eq!(targets(&record, &[], &twice)[0].suggested_ip, None);
+        // 고정 IP 탈리는 그때 보낸 주소로 간다(주소를 묻지 않는다).
+        let mut fixed = record.clone();
+        fixed.entries[0].applied.static_ip = true;
+        let rows = targets(&fixed, &[], &[]);
+        assert_eq!(rows[0].moved_ip, Some(ip("192.168.0.53")));
+        assert!(!rows[0].needs_address);
+        // 와이파이를 바꾼 적이 없으므로 비밀번호는 탈리에서 읽는다(프로필을 찾지 않는다).
+        assert!(rows[0].password_from_tally);
+        assert_eq!(rows[0].password_from, None);
     }
 
     #[test]

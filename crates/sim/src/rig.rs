@@ -189,6 +189,41 @@ impl Rig {
     }
 }
 
+/// 지금까지 쌓인 `TlIn` 변화 기록을 모두 꺼낸다(받은 순서). 가짜 탈리는 받은 `TlIn`의 내용이 바로 앞과 다를
+/// 때만 기록하므로, 한 탈리의 기록을 이으면 그 탈리가 본 값의 변화 순서가 된다.
+pub fn drain_observations(
+    observations: &mut mpsc::UnboundedReceiver<Observation>,
+) -> Vec<Observation> {
+    let mut seen = Vec::new();
+    while let Ok(observation) = observations.try_recv() {
+        seen.push(observation);
+    }
+    seen
+}
+
+/// 가짜 ATEM과 가짜 탈리가 받은 것 가운데 표준이 아닌 것이 있으면 그 설명을 돌려준다(없으면 `None`).
+/// - 가짜 ATEM: 표준 Hello(20바이트)와 명령 없는 12바이트 헤더 밖의 패킷을 받았는지.
+/// - 가짜 탈리: `TlIn` 밖의 명령을 받았는지.
+///
+/// "표준 패킷만 오갔다"는 확인이다. "ATEM이 무언가를 받았다", "탈리가 `TlIn`을 받았다"는 부르는 쪽이 따로 본다.
+pub fn nonstandard_traffic(atem: &FakeAtem, tallies: &[FakeTally]) -> Option<String> {
+    let unexpected = atem.unexpected_packets();
+    if !unexpected.is_empty() {
+        return Some(format!(
+            "가짜 ATEM이 표준이 아닌 패킷을 받음: {unexpected:02x?}"
+        ));
+    }
+    tallies.iter().find_map(|tally| {
+        let commands = tally.view().commands;
+        commands.iter().any(|name| name != "TlIn").then(|| {
+            format!(
+                "탈리 {}번이 TlIn 밖의 명령을 받음: {commands:?}",
+                tally.tally_no()
+            )
+        })
+    })
+}
+
 /// M/E 1 Program/Preview가 `program`/`preview`일 때 항등 매핑에서 탈리 `no`번의 불.
 pub fn expected_light(no: u8, program: u16, preview: u16) -> u8 {
     let no = u16::from(no);

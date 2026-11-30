@@ -91,6 +91,8 @@ async fn run(app: AppHandle, core: Arc<Core>) {
                     dirty = false;
                     last_emit = Some(Instant::now());
                 }
+                // 번호를 바꾼 탈리가 엔진 목록에 다시 보이면 남은 번호 변경 알림을 보낸다(진행이 끝난 뒤에도).
+                core.pending_numbers.flush(&core.handle);
                 if last_watch.is_none_or(|at| at.elapsed() >= WATCH_REFRESH) {
                     core.handle.set_address_watch(&watch_list(&core));
                     // 받는 PC에 보낼 카메라 이름(지금 장비의 별칭)도 같은 주기로 맞춘다.

@@ -529,6 +529,11 @@ fn validate_password(password: &str, options: &ValidationOptions, out: &mut Vec<
 
 // ───────────────────────── 탈리 자체 값 ─────────────────────────
 
+/// 실제로 허용하는 가장 큰 탈리 번호. 옵션으로 범위를 좁힐 수는 있어도 펌웨어 한도(40)를 넘길 수는 없다.
+pub(crate) fn effective_max_tally_no(options: &ValidationOptions) -> u16 {
+    options.max_tally_no.min(FIRMWARE_MAX_TALLY_NO)
+}
+
 /// 그대로 되돌려 보내는 값(번호·LED·이름)을 검증한다(명세 T1, T3, W7).
 ///
 /// 이 값들은 장소 이동으로 바뀌지 않지만, 범위를 벗어난 값(새 칩의 255 등)을 그대로 다시
@@ -538,8 +543,7 @@ pub fn validate_device_fields(
     options: &ValidationOptions,
 ) -> Vec<Violation> {
     let mut out = Vec::new();
-    // 옵션으로 범위를 좁힐 수는 있어도 펌웨어 한도(40)를 넘길 수는 없다.
-    let max_tally_no = options.max_tally_no.min(FIRMWARE_MAX_TALLY_NO);
+    let max_tally_no = effective_max_tally_no(options);
     if settings.tally_no < 1 || settings.tally_no > max_tally_no {
         out.push(Violation::error(
             Rule::T1,
@@ -626,6 +630,45 @@ pub fn validate_settings(
         out.extend(validate_relay(new.relay_ip, None, options));
     }
     out
+}
+
+/// 와이파이를 바꾸지 않고 **읽은 설정을 그대로 다시 보내는** 계획(이 PC로 연결, 기기 설정 변경)의
+/// 전체 검사.
+///
+/// 비밀번호는 설정 페이지에서 읽은 값(`new.wifi_password`)이다. 읽지 못했으면 W1 오류이고, 그 문구는
+/// `missing_password`로 바꾼다(작업마다 안내할 우회 방법이 다르다).
+pub(crate) fn validate_as_read(
+    new: &TallySettings,
+    options: &ValidationOptions,
+    missing_password: &str,
+) -> Vec<Violation> {
+    let auth = new.read_auth();
+    validate_settings(new, &auth, options)
+        .into_iter()
+        .map(|violation| {
+            if violation.rule == Rule::W1 && matches!(auth, WifiAuth::Missing) {
+                Violation::error(Rule::W1, Some(field::PASSWORD), missing_password)
+            } else {
+                violation
+            }
+        })
+        .collect()
+}
+
+/// 중계 PC 주소를 **새로 정하지 않는** 계획(원래 값으로 되돌리기, 읽은 값 그대로 다시 보내기)에서
+/// 그 주소의 검사를 "장비에 줄 수 있는 주소인가"로 좁힌다.
+///
+/// 공통 검사의 서브넷·게이트웨이 비교(`aIP`의 N5·N6)를 빼고, 주소 형식(0.x·127.x·224~255.x 금지)만
+/// 다시 본다. 탈리가 이미 쓰고 있는 주소가 다른 네트워크(게이트웨이 경유)여도 막지 않으려는 것이다.
+pub(crate) fn judge_relay_as_address_only(
+    violations: &mut Vec<Violation>,
+    relay: Ipv4Addr,
+    options: &ValidationOptions,
+) {
+    violations.retain(|violation| {
+        !(matches!(violation.rule, Rule::N5 | Rule::N6) && violation.field == Some("aIP"))
+    });
+    violations.extend(validate_relay(relay, None, options));
 }
 
 /// 장소 프로필만으로 미리 알 수 있는 문제를 찾는다(프로필 편집 화면용).

@@ -6,6 +6,7 @@
   import { app } from "../../lib/state.svelte";
   import type { BackupSummary, RevertTarget } from "../../lib/types";
   import Banner from "../../components/Banner.svelte";
+  import RevertAddressConfirm from "./RevertAddressConfirm.svelte";
 
   let backups = $state<BackupSummary[] | null>(null);
   let opening = $state<string | null>(null);
@@ -13,7 +14,10 @@
   let confirming = $state<{ backup: BackupSummary; targets: RevertTarget[]; addresses: Record<number, string> } | null>(null);
 
   onMount(async () => {
-    backups = (await app.run(() => api.backups())) ?? [];
+    const all = (await app.run(() => api.backups())) ?? [];
+    // 밝기·번호 기록(과 그 되돌린 기록)은 '탈리 설정' 화면의 '바꾼 기록'에서 되돌린다.
+    const edits = new Set(((await api.tallyEditHistory().catch(() => [])) ?? []).map((record) => record.id));
+    backups = all.filter((backup) => backup.kind !== "device_edit" && !edits.has(backup.id));
   });
 
   const kindText: Record<string, string> = { move: "장소 이동", revert: "되돌리기", recovery: "복구 모드", relink: "이 PC로 연결" };
@@ -55,36 +59,14 @@
 
 {#if confirming}
   {@const c = confirming}
-  <h2>지금 주소 확인: {c.backup.label}</h2>
-  <p>공유기가 주소를 정하는 방식(DHCP)으로 옮긴 탈리는 지금 주소를 알아야 되돌릴 수 있습니다. 이 PC에 접속한 같은 번호 탈리의 주소를 미리 넣었습니다. 맞는지 확인하고, 비어 있으면 입력하세요.</p>
-  <div class="panel table">
-    <table>
-      <thead><tr><th>탈리</th><th>원래 와이파이</th><th>비밀번호</th><th>지금 주소</th></tr></thead>
-      <tbody>
-        {#each c.targets as t (t.index)}
-          <tr data-revert-target={t.tally_no}>
-            <td class="num">{t.tally_no}번</td>
-            <td>{t.original_ssid}</td>
-            <td>{t.password_from_tally ? "탈리에서 읽은 값(와이파이는 그대로)" : t.password_from ? `'${t.password_from}' 프로필` : "백업에 저장된 값"}</td>
-            <td>
-              {#if t.needs_address}
-                <input type="text" bind:value={c.addresses[t.index]} placeholder="예: 192.168.50.101" style="width:170px" aria-label="{t.tally_no}번 탈리의 지금 주소" />
-                {#if !t.suggested_ip}<div class="sub small">이 PC에 접속한 {t.tally_no}번 탈리가 없거나 둘 이상이라 제안하지 못했습니다.</div>{/if}
-              {:else}
-                {t.moved_ip}
-              {/if}
-            </td>
-          </tr>
-        {/each}
-      </tbody>
-    </table>
-  </div>
-  <div class="actions">
-    <button class="btn" onclick={() => (confirming = null)} disabled={opening !== null}>취소</button>
-    <button class="btn primary" onclick={() => begin(c.backup, c.addresses)} disabled={opening !== null}>
-      {opening ? "읽는 중…" : "이 주소로 되돌리기 미리보기"}
-    </button>
-  </div>
+  <RevertAddressConfirm
+    title={c.backup.label}
+    targets={c.targets}
+    bind:addresses={confirming.addresses}
+    busy={opening !== null}
+    oncancel={() => (confirming = null)}
+    onconfirm={() => begin(c.backup, c.addresses)}
+  />
 {/if}
 
 <h2>백업 목록</h2>

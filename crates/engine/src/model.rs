@@ -860,6 +860,297 @@ pub struct LinkStatus {
     pub source: Option<LinkSourceStatus>,
 }
 
+/// 시험 신호('불 켜 보기'·'색 진단')를 보낼 탈리 고르기.
+///
+/// 시험 신호는 탈리 한 대가 아니라 **탈리 번호의 칸**에 얹는다. 번호가 같은 탈리가 여러 대면 모두 켜진다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TallyPick {
+    /// 접속 중인 탈리의 IP. 엔진이 지금 아는 그 탈리의 번호를 쓴다(번호를 아직 모르면 거부).
+    Ip(Ipv4Addr),
+    /// 탈리 번호(1~40).
+    Number(u8),
+}
+
+/// '불 켜 보기'를 시작하지 않은 이유.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentifyRefusal {
+    /// 그 주소에 접속해 있는 탈리가 없다.
+    NotConnected,
+    /// 그 탈리의 번호를 아직 모른다(읽는 중이거나 읽지 못했다).
+    NumberUnknown,
+    /// 탈리 번호가 1~40 밖이다(41은 칸이 없어 무엇을 보내도 켜지지 않는다).
+    NumberOutOfRange,
+    /// 그 번호가 지금 실제 송출 중이다.
+    OnProgram,
+    /// 그 번호가 지금 실제 프리뷰 중이다(이미 초록).
+    OnPreview,
+    /// 색 진단 중이다.
+    DiagRunning,
+    /// '차례로 모두 켜 보기': 켜 볼 번호가 없다(번호를 아는 접속 탈리가 없다).
+    NoTallies,
+}
+
+impl std::fmt::Display for IdentifyRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            IdentifyRefusal::NotConnected => "접속해 있는 탈리가 아니라 켜 볼 수 없습니다.",
+            IdentifyRefusal::NumberUnknown => {
+                "이 탈리의 번호를 아직 읽지 못해 켜 볼 수 없습니다. 잠시 뒤 다시 시도하세요."
+            }
+            IdentifyRefusal::NumberOutOfRange => {
+                "탈리 번호가 1~40 밖이라 켜 볼 수 없습니다. 탈리 번호를 1~40으로 바꾸세요."
+            }
+            IdentifyRefusal::OnProgram => "지금 송출 중이라 켜 볼 수 없습니다.",
+            IdentifyRefusal::OnPreview => "이미 초록(프리뷰)으로 켜져 있습니다.",
+            IdentifyRefusal::DiagRunning => "색 진단 중에는 켜 볼 수 없습니다.",
+            IdentifyRefusal::NoTallies => "번호를 아는 접속 탈리가 없어 켜 볼 수 없습니다.",
+        })
+    }
+}
+
+/// '불 켜 보기'가 끝난 이유.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentifyEndReason {
+    /// 정해진 횟수를 다 깜빡였다.
+    Completed,
+    /// 사용자가 멈췄다.
+    Stopped,
+    /// 다른 번호의 '불 켜 보기'를 시작해 이것을 그만뒀다.
+    Replaced,
+    /// 그 번호가 실제 송출이 됐다(차례가 왔을 때 송출 중이라 건너뛴 것도 여기).
+    OnProgram,
+    /// 그 번호가 실제 프리뷰가 됐다(차례가 왔을 때 프리뷰 중이라 건너뛴 것도 여기).
+    OnPreview,
+    /// 그 번호였던 탈리의 번호를 다시 읽게 됐다(다시 붙었거나 앱이 번호를 바꿨다고 알렸다). 다른 칸으로
+    /// 옮기지 않고 끝낸다.
+    NumberChanged,
+    /// 엔진이 내려간다.
+    Shutdown,
+}
+
+/// '불 켜 보기' 시작 결과.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifyStarted {
+    /// 깜빡이는 탈리 번호(1~40).
+    pub tally_no: u8,
+    /// 지금 접속해 있고 번호가 `tally_no`인 탈리 대수(엔진이 아는 것). 2 이상이면 그 탈리가 모두 깜빡인다.
+    pub same_number: u32,
+}
+
+/// 지금 깜빡이는 번호.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifyActive {
+    /// 탈리 번호.
+    pub tally_no: u8,
+    /// 지금 접속해 있고 번호가 `tally_no`인 탈리 대수(스냅샷을 만든 때 엔진이 아는 것). 2 이상이면 함께 깜빡인다.
+    #[serde(default)]
+    pub same_number: u32,
+    /// 지금 켬 구간인지.
+    pub lit: bool,
+    /// 몇 번째 깜빡임인지(1부터).
+    pub blink: u32,
+    /// 전체 깜빡임 횟수.
+    pub blinks: u32,
+    /// 스스로 끝나기까지 남은 시간.
+    pub remaining_ms: u64,
+}
+
+/// 끝난 '불 켜 보기'.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifyEnded {
+    /// 탈리 번호.
+    pub tally_no: u8,
+    /// 끝난 이유.
+    pub reason: IdentifyEndReason,
+    /// 끝난 시각(유닉스 ms).
+    pub at_unix_ms: u64,
+}
+
+/// '차례로 모두 켜 보기'에서 번호 하나의 차례.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentifySweepState {
+    /// 아직 차례가 오지 않았다(도중에 멈췄으면 그대로 남는다).
+    Waiting,
+    /// 지금 깜빡이는 중.
+    Running,
+    /// 끝났다(건너뛴 것 포함. 이유는 `reason`).
+    Done,
+}
+
+/// '차례로 모두 켜 보기'의 번호 하나.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifySweepItem {
+    /// 탈리 번호.
+    pub tally_no: u8,
+    /// 지금 접속해 있고 번호가 `tally_no`인 탈리 대수(스냅샷을 만든 때 엔진이 아는 것).
+    #[serde(default)]
+    pub same_number: u32,
+    /// 차례 상태.
+    pub state: IdentifySweepState,
+    /// 끝난 이유(`state`가 `done`일 때). 송출·프리뷰 중이라 건너뛴 번호는 `on_program`·`on_preview`다.
+    pub reason: Option<IdentifyEndReason>,
+}
+
+/// '차례로 모두 켜 보기' 진행 상태. 번호 순서로 하나씩 한다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentifySweep {
+    /// 진행 중인지(거짓이면 마지막 것의 결과).
+    pub running: bool,
+    /// 전체 번호 수.
+    pub total: u32,
+    /// 끝난(건너뛴 것 포함) 번호 수.
+    pub done: u32,
+    /// 차례 목록(번호 순서).
+    pub items: Vec<IdentifySweepItem>,
+}
+
+/// '불 켜 보기' 상태.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct IdentifyStatus {
+    /// 지금 깜빡이는 번호(한 번에 하나).
+    pub active: Option<IdentifyActive>,
+    /// '차례로 모두 켜 보기'(진행 중이거나 마지막 결과).
+    pub sweep: Option<IdentifySweep>,
+    /// 마지막으로 끝난 것.
+    pub last: Option<IdentifyEnded>,
+}
+
+/// '색 진단'이 게시하는 색.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagColor {
+    /// 초록(프리뷰 비트).
+    Green,
+    /// 빨강(송출 비트).
+    Red,
+    /// 꺼짐.
+    Off,
+}
+
+/// '색 진단'을 시작하지 않은 이유.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagRefusal {
+    /// 그 주소에 접속해 있는 탈리가 없다.
+    NotConnected,
+    /// 그 탈리의 번호를 아직 모른다.
+    NumberUnknown,
+    /// 탈리 번호가 1~40 밖이다.
+    NumberOutOfRange,
+    /// ATEM 접속 대상이 정해져 있거나(접속 시도 중 포함) 다른 TallyBridge에서 받는 쪽이다.
+    SourceConnected,
+    /// 실제 탈리 신호가 켜져 있다.
+    TallyActive,
+    /// '불 켜 보기' 중이다.
+    IdentifyRunning,
+    /// 이미 진단 중이다(멈춘 뒤 다시 시작한다).
+    AlreadyRunning,
+}
+
+impl std::fmt::Display for DiagRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            DiagRefusal::NotConnected => "접속해 있는 탈리가 아니라 진단할 수 없습니다.",
+            DiagRefusal::NumberUnknown => {
+                "이 탈리의 번호를 아직 읽지 못해 진단할 수 없습니다. 잠시 뒤 다시 시도하세요."
+            }
+            DiagRefusal::NumberOutOfRange => {
+                "탈리 번호가 1~40 밖이라 진단할 수 없습니다. 탈리 번호를 1~40으로 바꾸세요."
+            }
+            DiagRefusal::SourceConnected => {
+                "ATEM이나 보내는 PC에 연결돼 있으면 색 진단을 할 수 없습니다. 먼저 연결을 끊으세요."
+            }
+            DiagRefusal::TallyActive => "실제 탈리 신호가 켜져 있어 색 진단을 할 수 없습니다.",
+            DiagRefusal::IdentifyRunning => "불 켜 보기가 끝난 뒤 진단하세요.",
+            DiagRefusal::AlreadyRunning => "이미 색 진단 중입니다.",
+        })
+    }
+}
+
+/// '색 진단'이 끝난 이유.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagEndReason {
+    /// 정해진 횟수를 다 게시했다.
+    Completed,
+    /// 사용자가 멈췄다.
+    Stopped,
+    /// ATEM 접속 대상을 정했거나 다른 TallyBridge에서 받기 시작했다.
+    SourceConnected,
+    /// 실제 탈리 신호가 켜졌다.
+    RealTally,
+    /// 엔진이 내려간다.
+    Shutdown,
+}
+
+/// '색 진단' 시작 결과.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagStarted {
+    /// 진단하는 탈리 번호(1~40).
+    pub tally_no: u8,
+    /// 지금 접속해 있고 번호가 `tally_no`인 탈리 대수(엔진이 아는 것).
+    pub same_number: u32,
+    /// 실제로 적용한 간격(ms).
+    pub interval_ms: u32,
+    /// 실제로 적용한 횟수.
+    pub count: u32,
+}
+
+/// 진행 중인 '색 진단'.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagRunning {
+    /// 진단하는 탈리 번호.
+    pub tally_no: u8,
+    /// 지금 접속해 있고 번호가 `tally_no`인 탈리 대수(스냅샷을 만든 때 엔진이 아는 것).
+    #[serde(default)]
+    pub same_number: u32,
+    /// 간격(ms).
+    pub interval_ms: u32,
+    /// 전체 횟수.
+    pub count: u32,
+    /// 지금 몇 번째 색인지(1부터) = 지금까지 믹서가 색을 게시한 횟수. 시간이 밀려도 차례를 건너뛰지 않는다.
+    /// 탈리가 그 패킷을 실제로 받았는지는 세지 않는다.
+    pub step: u32,
+    /// 남은 횟수(지금 것 다음부터).
+    pub remaining: u32,
+    /// 지금 게시한 색. 초록 → 빨강 → 꺼짐 순서로 돈다.
+    pub color: DiagColor,
+    /// 시작한 시각(유닉스 ms).
+    pub started_unix_ms: u64,
+    /// 시작한 뒤 지난 시간.
+    pub elapsed_ms: u64,
+}
+
+/// 끝난 '색 진단'.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagEnded {
+    /// 진단한 탈리 번호.
+    pub tally_no: u8,
+    /// 끝난 이유.
+    pub reason: DiagEndReason,
+    /// 믹서가 색을 게시한 횟수(건너뛴 차례는 없다). 발생 빈도의 분모로 쓴다.
+    pub sent: u32,
+    /// 전체 횟수.
+    pub count: u32,
+    /// 간격(ms).
+    pub interval_ms: u32,
+    /// 끝난 시각(유닉스 ms).
+    pub at_unix_ms: u64,
+}
+
+/// '색 진단' 상태. `running`이 있으면 화면 맨 위에 "시험 중"을 띄운다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DiagStatus {
+    /// 진행 중인 진단.
+    pub running: Option<DiagRunning>,
+    /// 마지막으로 끝난 진단.
+    pub last: Option<DiagEnded>,
+}
+
 /// 상태 스냅샷. `EngineHandle::snapshot`이 돌려준다.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -875,7 +1166,8 @@ pub struct Snapshot {
     pub atem: AtemStatus,
     /// 탈리 서버 상태.
     pub server: ServerStatus,
-    /// 탈리에게 보내는 플래그 40개(bit0 = Program, bit1 = Preview).
+    /// 탈리 플래그 40개(bit0 = Program, bit1 = Preview). 언제나 **실제 값**이다: '불 켜 보기'·'색 진단'이 이 PC의
+    /// 탈리로 가는 프레임에 얹는 시험 신호는 들어 있지 않다(`identify`·`diag`를 본다).
     pub tally: Vec<u8>,
     /// 적용 중인 매핑.
     pub mapping: MappingStatus,
@@ -895,6 +1187,12 @@ pub struct Snapshot {
     pub address_watch: AddressWatchStatus,
     /// 두 대 연동 상태.
     pub link: LinkStatus,
+    /// '불 켜 보기' 상태.
+    #[serde(default)]
+    pub identify: IdentifyStatus,
+    /// '색 진단' 상태.
+    #[serde(default)]
+    pub diag: DiagStatus,
 }
 
 /// 엔진 이벤트. `EngineHandle::subscribe`로 받는다.
@@ -929,7 +1227,7 @@ pub enum Event {
         /// M/E별 Preview.
         preview: Vec<Option<u16>>,
     },
-    /// 탈리에게 보내는 플래그가 바뀌었다.
+    /// 탈리 플래그(실제 값)가 바뀌었다. 시험 신호('불 켜 보기'·'색 진단')는 들어 있지 않다.
     TallyChanged {
         /// 플래그 40개.
         flags: Vec<u8>,
@@ -1009,6 +1307,35 @@ pub enum Event {
     },
     /// 두 대 연동 상태가 바뀌었다(자세한 것은 스냅샷 `link`).
     LinkChanged,
+    /// 탈리 번호를 다시 읽으려고 알던 번호를 버렸다(그 탈리가 다시 붙었거나 앱이 번호를 바꿨다고 알렸다).
+    /// 다시 읽을 때까지 그 탈리의 번호는 "모름"이다.
+    TallyNumberForgotten {
+        /// 탈리 IP.
+        ip: Ipv4Addr,
+    },
+    /// '불 켜 보기'나 '색 진단'의 상태가 바뀌었다(자세한 것은 스냅샷 `identify`·`diag`).
+    TallyTestChanged,
+}
+
+/// [`Command`]의 실행 결과. `EngineHandle::execute_detailed`가 돌려준다(`execute`는 같은 일을 하고 결과를 버린다).
+///
+/// JSON 모양은 `{"result": "identify_started", "tally_no": 3, "same_number": 2}`처럼 결과 종류와 그 값이 한 층에 있다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum CommandOutcome {
+    /// 돌려줄 값이 없는 명령을 실행했다.
+    Done,
+    /// '불 켜 보기'를 시작했다(시작한 순간의 번호와 같은 번호 대수).
+    IdentifyStarted(IdentifyStarted),
+    /// '차례로 모두 켜 보기'를 시작했다(시작한 순간의 진행 상태).
+    IdentifyAllStarted(IdentifyStatus),
+    /// '색 진단'을 시작했다(시작한 순간의 번호·같은 번호 대수·적용한 간격과 횟수).
+    DiagStarted(DiagStarted),
+    /// 멈춤 명령을 실행했다.
+    Stopped {
+        /// 멈춘 것이 있었는지.
+        was_running: bool,
+    },
 }
 
 /// UI 명령. `EngineHandle::execute`로 실행한다(같은 일을 하는 메서드도 있다).
@@ -1098,6 +1425,40 @@ pub enum Command {
     SetLinkSend {
         /// 켜기/끄기.
         enabled: bool,
+    },
+    /// '불 켜 보기': 탈리 번호 하나의 칸에 초록(프리뷰)을 깜빡인다.
+    IdentifyStart {
+        /// 켜 볼 탈리(IP 또는 번호).
+        target: TallyPick,
+    },
+    /// '차례로 모두 켜 보기': 번호 순서로 하나씩 깜빡인다. `numbers`가 없으면 접속 중인 탈리의 아는 번호 전부.
+    IdentifyAllStart {
+        /// 켜 볼 번호(1~40). 없으면 접속 중인 탈리의 번호.
+        #[serde(default)]
+        numbers: Option<Vec<u8>>,
+    },
+    /// '불 켜 보기'(차례로 모두 포함)를 멈춘다.
+    IdentifyStop,
+    /// '색 진단'을 시작한다(ATEM 접속 대상이 없고 다른 TallyBridge에서 받지도 않을 때만).
+    DiagStart {
+        /// 진단할 탈리(IP 또는 번호).
+        target: TallyPick,
+        /// 간격(ms). 없으면 1000. 200~10000으로 맞춘다.
+        #[serde(default)]
+        interval_ms: Option<u32>,
+        /// 횟수. 없으면 300. 1~10000으로 맞춘다.
+        #[serde(default)]
+        count: Option<u32>,
+    },
+    /// '색 진단'을 멈춘다.
+    DiagStop,
+    /// 이 탈리의 번호를 바꿨다: 알던 번호를 버리고 바로 다시 읽는다.
+    TallyNumberChanged {
+        /// 탈리 IP.
+        ip: Ipv4Addr,
+        /// 바꾼 새 번호(알면). 알던 번호와 이 번호 가운데 어느 칸이든 송출 중이면 읽기를 미룬다.
+        #[serde(default)]
+        new_number: Option<u8>,
     },
 }
 

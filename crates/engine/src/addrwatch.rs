@@ -311,12 +311,11 @@ mod tests {
             let mut inner = lock(&server.inner);
             inner.socket = ServerState::Listening;
             inner.devices = vec![DeviceRow {
-                ip: ip("192.168.10.51"),
-                tally_no: Some(1),
+                number: crate::tally_server::NumberState::known(1),
                 active_sessions: 1,
                 connects: 1,
-                disconnects: 0,
                 last_recv: Some(Instant::now()),
+                ..DeviceRow::new(ip("192.168.10.51"))
             }];
         }
         let net = Arc::new(NetShared::default());

@@ -14,9 +14,10 @@ use tallybridge_tally_config::{
     RecoveredTally, RecoverySession, RecoveryStep, TallyMoveState, TallySettings, WifiState,
 };
 
+use crate::devices::{DeviceRun, DeviceRunView, DeviceValues};
 use crate::sites::ViolationView;
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -79,6 +80,10 @@ pub struct EntryView {
     pub wifi_connected: Option<bool>,
     /// 탈리가 보고한 신호 세기(dBm).
     pub signal_dbm: Option<i32>,
+    /// 지금 기기 설정(탈리 번호·LED 막대 밝기). 기기 설정 미리보기에 쓴다.
+    pub device_current: Option<DeviceValues>,
+    /// 바꿀 기기 설정.
+    pub device_new: Option<DeviceValues>,
 }
 
 impl EntryView {
@@ -100,6 +105,8 @@ impl EntryView {
                 .and_then(|status| status.wifi)
                 .map(|wifi| wifi == WifiState::Connected),
             signal_dbm: status.and_then(|status| status.signal_dbm),
+            device_current: entry.current().map(DeviceValues::from),
+            device_new: entry.new_settings().map(DeviceValues::from),
         }
     }
 
@@ -243,6 +250,8 @@ pub struct JobView {
     pub site_revision: Option<u64>,
     /// '이 PC로 연결'을 되돌리는 작업인지(되돌리면 탈리가 예전 중계기 주소를 다시 본다).
     pub reverts_relink: bool,
+    /// 기기 설정(밝기·번호) 작업이면 그 진행 상태. 이 작업은 '탈리 설정' 화면에서 진행한다.
+    pub device_edit: Option<DeviceRunView>,
 }
 
 /// 복구 작업의 내용.
@@ -320,12 +329,15 @@ pub struct Job {
     rest: Mutex<RestRun>,
     /// '이 PC로 연결'을 되돌리는 작업인지.
     reverts_relink: AtomicBool,
+    /// 기기 설정(밝기·번호) 작업의 진행 기록(그 작업과 그 되돌리기에만 있다).
+    device_run: Option<DeviceRun>,
 }
 
-/// 보내는 동안 쥐고 있는 표시. 버리면 풀린다.
-pub struct BusyGuard<'a>(&'a Job);
+/// 작업 자리 잠금 안에서 잡은 '보내는 중' 표시([`JobSlot::begin_current`]). 버리면 풀린다. 탈리에 보내는 모든
+/// 명령이 이것 하나로 보내는 중을 잡는다(같은 보내기 직전 확인이 보는 열린 작업이 곧 보내는 작업이 되게).
+pub struct OwnedBusy(Arc<Job>);
 
-impl Drop for BusyGuard<'_> {
+impl Drop for OwnedBusy {
     fn drop(&mut self) {
         self.0.busy.store(false, Ordering::SeqCst);
     }
@@ -335,14 +347,6 @@ impl Job {
     /// 지금 탈리로 보내는 중인지.
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::SeqCst)
-    }
-
-    /// 전송을 시작한다고 표시한다. 이미 보내는 중이면 거절한다.
-    pub fn begin(&self) -> Result<BusyGuard<'_>, String> {
-        self.busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .map(|_| BusyGuard(self))
-            .map_err(|_| "이미 탈리로 설정을 보내는 중입니다. 끝날 때까지 기다리세요.".to_string())
     }
 
     /// 시험으로 보낸 탈리를 기억한다.
@@ -358,6 +362,23 @@ impl Job {
     /// 시험으로 보낸 탈리의 순번.
     pub fn trial_index(&self) -> Option<usize> {
         *lock(&self.trial_index)
+    }
+
+    /// 기기 설정(밝기·번호) 작업이면 그 진행 기록.
+    pub fn device_run(&self) -> Option<&DeviceRun> {
+        self.device_run.as_ref()
+    }
+
+    /// 장소 이동·이 PC로 연결·되돌리기의 단계 명령(시험 → 확인 → 나머지)이 다룰 수 있는 작업인지.
+    /// 기기 설정 작업은 한 대마다 다시 접속을 확인하는 자기 진행 명령으로만 보낸다.
+    pub fn ensure_network_job(&self) -> Result<(), String> {
+        match self.device_run {
+            None => Ok(()),
+            Some(_) => Err(
+                "이 작업은 밝기·번호를 바꾸는 작업입니다. '탈리 설정' 화면에서 진행하세요."
+                    .to_string(),
+            ),
+        }
     }
 
     /// 도착 기다리기 기록을 읽고 고친다.
@@ -474,6 +495,7 @@ impl Job {
             recovery,
             site_revision: self.site_revision,
             reverts_relink: self.reverts_relink.load(Ordering::SeqCst),
+            device_edit: self.device_run.as_ref().map(DeviceRun::view),
         }
     }
 }
@@ -504,12 +526,19 @@ pub struct Reservation {
     slot: Arc<JobSlot>,
     committed: bool,
     site_revision: Option<u64>,
+    device_run: Option<DeviceRun>,
 }
 
 impl Reservation {
     /// 이 작업에 쓴 장소 프로필 스냅샷의 개정 번호를 적어 둔다.
     pub fn with_site_revision(mut self, revision: u64) -> Reservation {
         self.site_revision = Some(revision);
+        self
+    }
+
+    /// 기기 설정(밝기·번호) 작업으로 연다: 진행 기록을 붙인다.
+    pub fn with_device_run(mut self, run: DeviceRun) -> Reservation {
+        self.device_run = Some(run);
         self
     }
 
@@ -533,6 +562,7 @@ impl Reservation {
             arrival: Mutex::new(None),
             rest: Mutex::new(RestRun::default()),
             reverts_relink: AtomicBool::new(false),
+            device_run: self.device_run.take(),
         });
         *lock(&self.slot.state) = Slot::Open(Arc::clone(&job));
         self.committed = true;
@@ -563,6 +593,7 @@ impl JobSlot {
                     slot: Arc::clone(self),
                     committed: false,
                     site_revision: None,
+                    device_run: None,
                 })
             }
             Slot::Preparing(other) => Err(format!(
@@ -595,6 +626,21 @@ impl JobSlot {
             Slot::Open(job) => Some(Arc::clone(job)),
             _ => None,
         }
+    }
+
+    /// 열려 있는 작업을 꺼내면서 같은 자리 잠금 안에서 '보내는 중'을 잡는다. 꺼낸 뒤 '보내는 중'을 잡기 전에
+    /// 작업이 닫혀, 닫힌 작업이 보내는 일이 없다([`JobSlot::close`]는 같은 잠금 안에서 보내는 중이면 닫지 않는다).
+    pub fn begin_current(&self) -> Result<(Arc<Job>, OwnedBusy), String> {
+        let state = lock(&self.state);
+        let Slot::Open(job) = &*state else {
+            return Err("열려 있는 작업이 없습니다. 처음부터 다시 시작하세요.".to_string());
+        };
+        job.busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| {
+                "이미 탈리로 설정을 보내는 중입니다. 끝날 때까지 기다리세요.".to_string()
+            })?;
+        Ok((Arc::clone(job), OwnedBusy(Arc::clone(job))))
     }
 
     /// 열려 있는 작업. 없으면 사용자 문구의 오류.
@@ -904,9 +950,9 @@ mod tests {
             None,
             body,
         );
-        let guard = job.begin().unwrap();
+        let (_, guard) = slot.begin_current().unwrap();
         assert!(job.view().busy);
-        assert!(job.begin().is_err());
+        assert!(slot.begin_current().is_err());
         assert!(slot.close().unwrap_err().contains("보내는 중"));
         assert!(slot.current().is_some());
         drop(guard);
@@ -915,6 +961,28 @@ mod tests {
         // 빈 자리를 닫아도 오류가 아니다.
         slot.close().unwrap();
         assert!(slot.require().is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn begin_current_and_close_never_interleave() {
+        // 보내는 중을 잡은 작업은 닫히지 않고, 닫힌 뒤에는 보내는 중을 잡을 작업이 없다.
+        let slot = Arc::new(JobSlot::default());
+        assert!(slot.begin_current().is_err());
+        let (body, dir) = empty_session("jobs-owned");
+        slot.reserve("밝기·번호 바꾸기").unwrap().commit(
+            PlanKind::DeviceEdit,
+            "밝기".into(),
+            None,
+            body,
+        );
+        let (job, busy) = slot.begin_current().unwrap();
+        assert!(job.is_busy());
+        assert!(slot.begin_current().is_err(), "두 번 잡지 않는다");
+        assert!(slot.close().is_err(), "보내는 중에는 닫지 않는다");
+        drop(busy);
+        slot.close().unwrap();
+        assert!(slot.begin_current().is_err(), "닫힌 작업은 보내지 않는다");
         let _ = std::fs::remove_dir_all(dir);
     }
 

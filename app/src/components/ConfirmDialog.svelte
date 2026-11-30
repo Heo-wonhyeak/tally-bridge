@@ -26,7 +26,7 @@
     <div class="dialog">
       <h3>{app.confirm.title}</h3>
       {#each app.confirm.lines as line, i (i)}
-        <p>{line}</p>
+        {#if typeof line === "string"}<p>{line}</p>{:else}<p><b>{line.bold}</b></p>{/if}
       {/each}
       <div class="actions">
         <button class="btn" onclick={cancel}>취소</button>

@@ -31,6 +31,10 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 
 use crate::addrcheck::{live_check_target, live_violation, AddressProbe, AddressProber};
 use crate::backup::{BackupEntry, BackupRecord, BackupResult, BackupStore};
+use crate::device_edit::{
+    check_numbers, is_device_edit_revert, number_change, restore_of, DeviceEditOptions,
+    DeviceEditTarget, OtherTally,
+};
 use crate::encode::encode_save_form;
 use crate::error::FailureReason;
 use crate::html::{parse_settings_page, TallyPage};
@@ -142,6 +146,17 @@ pub enum SessionError {
         "전송 작업이 비정상 종료했습니다. 보내던 탈리의 설정이 바뀌었을 수 있으니 확인하세요."
     )]
     StepAborted,
+    /// 탈리 번호를 바꾸는 다른 탈리를 보내지 못해(거부·실패) 이 탈리의 번호 변경을 보내지 않았다.
+    /// 그 탈리가 옛 번호에 남아 있을 수 있어, 이어서 보내면 같은 번호가 두 대가 될 수 있다.
+    #[error(
+        "번호를 바꾸는 다른 탈리(순번 {blocked_by})를 보내지 못해 이 탈리의 번호는 바꾸지 않았습니다. 그 탈리를 먼저 다시 보내거나 미리보기를 다시 만드세요."
+    )]
+    RenumberHalted {
+        /// 요청한 순번.
+        index: usize,
+        /// 보내지 못한 탈리의 순번.
+        blocked_by: usize,
+    },
 }
 
 /// 되돌리기 옵션.
@@ -159,6 +174,12 @@ pub struct RevertOptions {
     pub address_overrides: BTreeMap<usize, Ipv4Addr>,
     /// 되돌릴 백업 항목 번호. `None`이면 설정이 바뀌었을 수 있는 항목 전부.
     pub entries: Option<Vec<usize>>,
+    /// 기기 설정 변경 백업을 되돌릴 때만 쓴다: 지금 접속 중인 탈리(번호 중복 검사용,
+    /// [`DeviceEditOptions::other_tallies`]와 같다). 되돌린 번호를 다른 탈리가 쓰면 오류다.
+    pub other_tallies: Vec<OtherTally>,
+    /// 기기 설정 변경 백업을 되돌릴 때만 쓴다: 되돌린 번호가 다른 탈리와 겹쳐도 경고로 본다
+    /// ([`DeviceEditOptions::allow_duplicate_numbers`]와 같다).
+    pub allow_duplicate_numbers: bool,
 }
 
 /// 되돌리기 계획을 만들 수 없는 이유.
@@ -179,6 +200,15 @@ pub enum RevertError {
         /// 항목 번호.
         entry: usize,
     },
+    /// 기기 설정 변경 백업에서, 이 작업이 한 번도 보내지 않은 항목을 되돌리려 했다.
+    #[error("백업 항목 {entry} 의 탈리에는 이 작업에서 아무것도 보내지 않았습니다. 되돌릴 것이 없습니다.")]
+    NotApplied {
+        /// 항목 번호.
+        entry: usize,
+    },
+    /// 기기 설정(번호·밝기)을 되돌린 기록은 다시 되돌리지 않는다.
+    #[error("이 백업은 기기 설정(탈리 번호·LED 막대 밝기)을 되돌린 기록이라 다시 되돌릴 수 없습니다. 번호·밝기는 기기 설정 변경으로 다시 바꾸세요.")]
+    DeviceEditRevert,
 }
 
 /// 탈리 읽기·계획·전송의 진입점. 복제해도 같은 탈리에 대한 요청은 직렬화된다.
@@ -335,6 +365,35 @@ impl Mover {
         self.apply_live_checks(plan).await
     }
 
+    /// 기기 설정 변경: 대상 탈리를 읽고 탈리 번호(`tNo`)·LED 막대 밝기(`neoPxBright`)만 바꾸는
+    /// 계획(미리보기)을 만든다. 아무것도 바꾸지 않는다.
+    ///
+    /// 나머지 필드는 읽은 값 그대로 전부 보낸다. 비밀번호는 접속 중인 탈리의 설정 페이지에서 읽은
+    /// 값이다(없으면 거부). 번호는 1~40, 밝기는 1~255이고, 바꿀 것이 없는 탈리와 바꾼 뒤 번호가
+    /// 다른 탈리와 겹치는 탈리는 거부한다([`crate::device_edit`]). 대상의 `expected_tally_no`는
+    /// **바꾸기 전** 번호다.
+    ///
+    /// 저장하면 탈리가 재시작한다(10~20초). 송출 중인 탈리를 빼는 일은 호출자가 한다.
+    pub async fn prepare_device_edit(
+        &self,
+        targets: &[DeviceEditTarget],
+        options: &DeviceEditOptions,
+    ) -> MovePlan {
+        let addresses: Vec<MoveTarget> = targets.iter().map(|target| target.target).collect();
+        let reads = self.read_all(&addresses).await;
+        let plan = MovePlan::device_edit_before_numbers(
+            reads
+                .into_iter()
+                .zip(targets.iter().map(|target| target.edit))
+                .collect(),
+            &self.options.validation,
+        );
+        // 번호 중복은 보내기 전 주소 확인까지 끝난 뒤에 본다(거기서 거부된 대상도 지금 번호에 남는다).
+        let mut plan = self.apply_live_checks(plan).await;
+        check_numbers(&mut plan.entries, options);
+        plan
+    }
+
     /// 설정 AP에 붙은 탈리 한 대를 읽어 복구 계획을 만든다([`crate::recovery`]가 쓴다).
     pub(crate) async fn prepare_recovery(
         &self,
@@ -365,11 +424,22 @@ impl Mover {
     /// 되돌리는 것은 네트워크 설정(와이파이, 주소, 중계 PC 주소)이다. PC가 탈리의 **현재** 네트워크에
     /// 있어야 한다. 여러 탈리의 원래 와이파이가 서로 달랐다면 `wifi_auth`는 그 전부에 쓰이므로
     /// `entry_auth`로 항목마다 주거나 `entries`로 나눠서 되돌린다.
+    ///
+    /// 이 PC로 연결 백업은 `aIP`만, 기기 설정 변경 백업은 그때 바꾼 번호·LED 막대 밝기만 원래 값으로
+    /// 돌린다. 둘 다 와이파이·주소는 건드리지 않고 비밀번호는 지금 탈리에서 읽은 값을 쓴다
+    /// (`wifi_auth`·`entry_auth`는 쓰지 않는다). 기기 설정 변경 백업에서는 이 작업이 한 번도 보내지 않은
+    /// 항목을 고를 수 없고([`RevertError::NotApplied`]), 기기 설정을 되돌린 세션이 남긴 백업은 다시
+    /// 되돌릴 수 없다([`RevertError::DeviceEditRevert`]).
     pub async fn prepare_revert(
         &self,
         record: &BackupRecord,
         options: &RevertOptions,
     ) -> Result<MovePlan, RevertError> {
+        // 기기 설정을 되돌린 기록을 일반 되돌리기로 다루면 네트워크 설정을 다시 쓰게 된다.
+        if is_device_edit_revert(record) {
+            return Err(RevertError::DeviceEditRevert);
+        }
+        let device_edit = record.kind == PlanKind::DeviceEdit;
         let mut indices = match &options.entries {
             Some(list) => list.clone(),
             None => record.possibly_applied(),
@@ -387,6 +457,10 @@ impl Mover {
                 .entries
                 .get(index)
                 .ok_or(RevertError::EntryOutOfRange { entry: index })?;
+            // 이 작업이 보내지 않은 탈리의 번호·밝기를 백업의 옛 값으로 덮지 않는다.
+            if device_edit && !entry.result.may_have_applied() {
+                return Err(RevertError::NotApplied { entry: index });
+            }
             let address = options
                 .address_overrides
                 .get(&index)
@@ -395,23 +469,39 @@ impl Mover {
                 .ok_or(RevertError::AddressUnknown { entry: index })?;
             targets.push(MoveTarget {
                 address,
-                expected_tally_no: Some(entry.original.tally_no),
+                // 기기 설정 변경은 번호를 바꿨을 수 있다. 지금 탈리는 바꾼 뒤 번호여야 한다(저장되지
+                // 않아 바꾸기 전 상태 그대로면 계획이 "되돌릴 것 없음"으로 끝낸다).
+                expected_tally_no: Some(if device_edit {
+                    entry.applied.tally_no
+                } else {
+                    entry.original.tally_no
+                }),
             });
-            desired.push(if record.kind == PlanKind::Relink {
+            desired.push(match record.kind {
                 // 이 PC로 연결을 되돌릴 때는 와이파이를 바꾼 적이 없으므로 aIP만 원래 값으로 돌린다
                 // (비밀번호는 지금 탈리에서 읽은 값). 원래 주소가 다른 네트워크였어도 그대로 돌린다.
-                DesiredSource::Relink {
+                PlanKind::Relink => DesiredSource::Relink {
                     relay_ip: entry.original.relay_ip,
                     check_subnet: false,
+                },
+                // 기기 설정 변경을 되돌릴 때도 와이파이·주소는 건드리지 않고, 그때 바꾼 번호·밝기만
+                // 원래 값으로 돌린다(비밀번호는 지금 탈리에서 읽은 값).
+                PlanKind::DeviceEdit => {
+                    let (edit, restore) = restore_of(&entry.original, &entry.applied);
+                    DesiredSource::DeviceEdit {
+                        edit,
+                        restore: Some(restore),
+                    }
                 }
-            } else {
-                DesiredSource::Fixed(desired_from_original(
-                    &entry.original,
-                    options
-                        .entry_auth
-                        .get(&index)
-                        .or(options.wifi_auth.as_ref()),
-                ))
+                PlanKind::Move | PlanKind::Revert | PlanKind::Recovery => {
+                    DesiredSource::Fixed(desired_from_original(
+                        &entry.original,
+                        options
+                            .entry_auth
+                            .get(&index)
+                            .or(options.wifi_auth.as_ref()),
+                    ))
+                }
             });
         }
 
@@ -428,7 +518,18 @@ impl Mover {
             &self.options.validation,
             &[],
         );
-        Ok(self.apply_live_checks(plan).await)
+        let mut plan = self.apply_live_checks(plan).await;
+        if device_edit {
+            // 번호를 되돌리는 계획이면 되돌린 뒤 번호로 중복을 본다(주소 확인이 끝난 뒤에).
+            check_numbers(
+                &mut plan.entries,
+                &DeviceEditOptions {
+                    other_tallies: options.other_tallies.clone(),
+                    allow_duplicate_numbers: options.allow_duplicate_numbers,
+                },
+            );
+        }
+        Ok(plan)
     }
 
     /// 계획으로 전송 세션을 만든다. 아직 아무것도 보내지 않는다.
@@ -659,6 +760,10 @@ impl MoveSession {
     ///
     /// 시험이 실패했으면 같은 탈리나 다른 탈리로 다시 부를 수 있다. 실패 사유의 `request_sent`가
     /// `true`면 탈리 설정이 바뀌었을 수 있으니 먼저 상태를 확인한다(명세 §5.5).
+    ///
+    /// 번호를 바꾸는 탈리인데 번호를 바꾸는 **다른** 탈리가 `Failed`·`Rejected`로 남아 있으면 보내지
+    /// 않고 [`SessionError::RenumberHalted`]를 돌려준다(그 탈리가 옛 번호에 남아 있을 수 있다. 이 탈리의
+    /// 상태는 바뀌지 않는다). 실패한 시험 탈리를 다시 보내거나, 번호를 바꾸지 않는 탈리로 시험한다.
     pub async fn send_trial(&self, index: usize) -> Result<TallyMoveState, SessionError> {
         let core = Arc::clone(&self.core);
         self.finish(run_owned(async move { core.step_send_trial(index).await }).await)
@@ -682,12 +787,30 @@ impl MoveSession {
     /// 대기 중인 나머지 탈리를 순서대로 보낸다. 시험 이동이 확인된 뒤에만 된다.
     ///
     /// 한 대가 실패해도 다음 탈리로 넘어간다. 실패한 탈리는 자동으로 다시 보내지 않는다.
+    ///
+    /// **`Ok`는 "모두 보냈다"가 아니다.** 돌려준 상태 목록에서 탈리마다 확인한다. `Pending`으로 남은
+    /// 탈리는 보내지 않은 것이다([`CancelHandle`]로 멈췄거나 아래 규칙으로 보내지 않았다).
+    ///
+    /// **번호 변경의 멈춤**: 번호를 바꾸는 탈리 하나를 보내지 못하면(`Failed`·`Rejected`) 번호를 바꾸는
+    /// 나머지 탈리는 보내지 않고 `Pending`으로 남긴다. 못 보낸 탈리가 옛 번호에 남아 있을 수 있어, 이어서
+    /// 보내면 같은 번호가 두 대가 될 수 있기 때문이다. 번호를 바꾸지 않는 탈리는 계속 보낸다. 이어 가는
+    /// 길은 못 보낸 탈리의 상태에 따라 다르다.
+    ///
+    /// - `Failed`: [`MoveSession::send_one`]으로 그 탈리를 다시 보낸다. 수락되면 `send_rest`를 다시 불러
+    ///   남은 탈리를 보낸다.
+    /// - `Rejected`(보내기 직전 주소 확인에서 거부): 이 세션에서는 그 탈리를 다시 보낼 수 없고, 남은 번호
+    ///   변경도 풀리지 않는다. 미리보기를 다시 만들어 새 세션으로 보낸다.
     pub async fn send_rest(&self) -> Result<Vec<TallyMoveState>, SessionError> {
         let core = Arc::clone(&self.core);
         self.finish(run_owned(async move { core.step_send_rest().await }).await)
     }
 
     /// 실패한(또는 멈춰서 대기 중인) 탈리 한 대를 다시 보낸다. 시험 이동이 확인된 뒤에만 된다.
+    ///
+    /// 번호를 바꾸는 탈리인데 번호를 바꾸는 **다른** 탈리가 `Failed`·`Rejected`로 남아 있으면 보내지
+    /// 않고 [`SessionError::RenumberHalted`]를 돌려준다(이 탈리의 상태는 `Pending` 그대로다).
+    /// `blocked_by`의 탈리를 먼저 다시 보내 수락되게 한다. 그 탈리가 `Rejected`면 다시 보낼 수 없으므로
+    /// 미리보기를 다시 만든다([`MoveSession::send_rest`]의 설명).
     pub async fn send_one(&self, index: usize) -> Result<TallyMoveState, SessionError> {
         let core = Arc::clone(&self.core);
         self.finish(run_owned(async move { core.step_send_one(index).await }).await)
@@ -747,6 +870,32 @@ impl SessionCore {
         }
     }
 
+    /// 번호를 바꾸는 항목을 지금 보내면 안 되는 이유가 되는 항목의 순번.
+    ///
+    /// 번호를 바꾸는 **다른** 항목 중 보내려다 못 보낸 것(거부·실패)이 있으면 그 탈리는 옛 번호에 남아
+    /// 있을 수 있다. 그 상태에서 번호를 바꾸는 항목을 더 보내면 같은 번호가 두 대가 될 수 있으므로
+    /// 보내지 않는다. 못 보낸 항목을 다시 보내 수락되면 풀린다. 번호를 바꾸지 않는 항목은 해당 없다.
+    fn renumber_blocker(&self, state: &SessionState, index: usize) -> Option<usize> {
+        let renumbers = |entry: &PlanEntry| number_change(entry).is_some();
+        if !self.plan.entries.get(index).is_some_and(renumbers) {
+            return None;
+        }
+        self.plan
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(other, entry)| {
+                *other != index
+                    && entry.readiness == Readiness::Ready
+                    && renumbers(entry)
+                    && matches!(
+                        state.states.get(*other).map(|state| &state.status),
+                        Some(MoveStatus::Failed { .. } | MoveStatus::Rejected { .. })
+                    )
+            })
+            .map(|(other, _)| other)
+    }
+
     fn state_of(&self, index: usize) -> Result<TallyMoveState, SessionError> {
         self.lock()
             .states
@@ -767,6 +916,9 @@ impl SessionCore {
                 _ => {}
             }
             self.check_sendable(&state, index)?;
+            if let Some(blocked_by) = self.renumber_blocker(&state, index) {
+                return Err(SessionError::RenumberHalted { index, blocked_by });
+            }
             state.stage = Stage::TrialSent { index };
         }
         self.send_entry(index).await;
@@ -783,11 +935,15 @@ impl SessionCore {
                 tracing::info!("일괄 이동을 중간에 멈췄습니다");
                 break;
             }
-            let pending = self
-                .lock()
-                .states
-                .get(index)
-                .is_some_and(|entry| entry.status == MoveStatus::Pending);
+            // 번호를 바꾸는 항목은, 번호를 바꾸는 다른 항목을 못 보낸 뒤에는 보내지 않고 대기로 둔다.
+            let pending = {
+                let state = self.lock();
+                state
+                    .states
+                    .get(index)
+                    .is_some_and(|entry| entry.status == MoveStatus::Pending)
+                    && self.renumber_blocker(&state, index).is_none()
+            };
             if pending {
                 self.send_entry(index).await;
             }
@@ -804,6 +960,9 @@ impl SessionCore {
                 return Err(SessionError::TrialNotConfirmed);
             }
             self.check_sendable(&state, index)?;
+            if let Some(blocked_by) = self.renumber_blocker(&state, index) {
+                return Err(SessionError::RenumberHalted { index, blocked_by });
+            }
         }
         self.send_entry(index).await;
         self.state_of(index)

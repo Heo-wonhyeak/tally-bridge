@@ -10,6 +10,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use crate::addrcheck::stored_check_violations;
+use crate::device_edit::{self, DeviceEdit, DeviceEditOptions, Restore};
 use crate::error::FailureReason;
 use crate::html::{TallyPage, TallyStatus};
 use crate::profile::SiteProfile;
@@ -30,6 +31,9 @@ pub enum PlanKind {
     Recovery,
     /// 이 PC로 연결: 같은 와이파이에 있는 탈리의 ATEM switcher IP(`aIP`)만 이 PC 주소로 바꾼다.
     Relink,
+    /// 기기 설정 변경: 접속 중인 탈리의 탈리 번호(`tNo`)와 LED 막대 밝기(`neoPxBright`)만 바꾼다
+    /// ([`crate::device_edit`]).
+    DeviceEdit,
 }
 
 impl PlanKind {
@@ -39,6 +43,7 @@ impl PlanKind {
             PlanKind::Revert => "revert",
             PlanKind::Recovery => "recovery",
             PlanKind::Relink => "relink",
+            PlanKind::DeviceEdit => "device-edit",
         }
     }
 }
@@ -211,6 +216,14 @@ pub(crate) enum DesiredSource<'a> {
         /// 새 주소가 탈리와 같은 네트워크인지 검사할지(되돌리기에서는 원래 값으로 돌리므로 끈다).
         check_subnet: bool,
     },
+    /// 읽은 설정에서 탈리 번호·LED 막대 밝기만 바꾼다([`crate::device_edit`]). 나머지는 읽은 값
+    /// 그대로다.
+    DeviceEdit {
+        /// 바꿀 값.
+        edit: DeviceEdit,
+        /// 백업으로 되돌리는 중이면 그 백업의 번호(이때는 목록 번호 대신 이것으로 같은 탈리인지 본다).
+        restore: Option<Restore>,
+    },
 }
 
 pub(crate) struct PlanInput<'a> {
@@ -235,6 +248,44 @@ impl MovePlan {
             })
             .collect();
         build(PlanKind::Move, profile.name.clone(), inputs, options, &[])
+    }
+
+    /// 읽어 둔 설정과 탈리별 바꿀 값으로 기기 설정 변경 계획을 만든다(통신 없음).
+    ///
+    /// 보통은 [`crate::mover::Mover::prepare_device_edit`]가 탈리를 읽은 뒤 이것을 부른다.
+    pub fn for_device_edit(
+        reads: Vec<(TallyRead, DeviceEdit)>,
+        edit_options: &DeviceEditOptions,
+        options: &ValidationOptions,
+    ) -> MovePlan {
+        let mut plan = MovePlan::device_edit_before_numbers(reads, options);
+        device_edit::check_numbers(&mut plan.entries, edit_options);
+        plan
+    }
+
+    /// 기기 설정 변경 계획에서 번호 중복 검사만 뺀 것. 번호 검사([`device_edit::check_numbers`])는
+    /// 보내기 전 주소 확인까지 끝난 뒤에 해야 하므로 실행부가 따로 부른다.
+    pub(crate) fn device_edit_before_numbers(
+        reads: Vec<(TallyRead, DeviceEdit)>,
+        options: &ValidationOptions,
+    ) -> MovePlan {
+        let inputs = reads
+            .into_iter()
+            .map(|(read, edit)| PlanInput {
+                read,
+                desired: DesiredSource::DeviceEdit {
+                    edit,
+                    restore: None,
+                },
+            })
+            .collect();
+        build(
+            PlanKind::DeviceEdit,
+            device_edit::LABEL.to_string(),
+            inputs,
+            options,
+            &[],
+        )
     }
 
     /// 계획의 종류.
@@ -262,6 +313,9 @@ impl MovePlan {
 }
 
 /// 계획을 만든다. `reserved`는 이미 다른 탈리에 배정해 쓸 수 없는 주소다.
+///
+/// 번호를 바꿀 수 있는 계획(기기 설정 변경과 그 되돌리기)의 번호 중복은 여기서 보지 않는다. 만든 뒤
+/// [`device_edit::check_numbers`]가 바꾼 뒤 번호로 본다.
 pub(crate) fn build(
     kind: PlanKind,
     label: String,
@@ -269,12 +323,15 @@ pub(crate) fn build(
     options: &ValidationOptions,
     reserved: &[Ipv4Addr],
 ) -> MovePlan {
+    let renumbering = inputs
+        .iter()
+        .any(|input| matches!(input.desired, DesiredSource::DeviceEdit { .. }));
     let mut entries: Vec<PlanEntry> = inputs
         .into_iter()
         .map(|input| build_entry(kind, input, options))
         .collect();
 
-    cross_check(&mut entries, reserved);
+    cross_check(&mut entries, reserved, renumbering);
 
     for entry in &mut entries {
         entry.readiness = if entry.read_error.is_some() || entry.current.is_none() {
@@ -321,7 +378,15 @@ fn build_entry(kind: PlanKind, input: PlanInput<'_>, options: &ValidationOptions
     };
     let current = page.settings;
 
-    if let Some(expected) = target.expected_tally_no {
+    // 기기 설정 되돌리기는 백업의 두 번호(바꾸기 전·바꾼 뒤)로 같은 탈리인지 따로 본다.
+    let restoring = matches!(
+        desired,
+        DesiredSource::DeviceEdit {
+            restore: Some(_),
+            ..
+        }
+    );
+    if let Some(expected) = target.expected_tally_no.filter(|_| !restoring) {
         if current.tally_no != expected {
             entry.violations.push(Violation::error(
                 Rule::Identity,
@@ -334,19 +399,38 @@ fn build_entry(kind: PlanKind, input: PlanInput<'_>, options: &ValidationOptions
         }
     }
 
-    if let DesiredSource::Relink {
-        relay_ip,
-        check_subnet,
-    } = desired
-    {
-        let new = crate::relink::relink_settings(&current, relay_ip);
-        entry.violations.extend(crate::relink::relink_violations(
-            &current,
-            &new,
-            &page.status,
+    // 읽은 설정을 그대로 두고 정해진 칸만 바꾸는 계획(이 PC로 연결, 기기 설정 변경).
+    let in_place = match &desired {
+        DesiredSource::Relink {
+            relay_ip,
             check_subnet,
-            options,
-        ));
+        } => {
+            let new = crate::relink::relink_settings(&current, *relay_ip);
+            let violations = crate::relink::relink_violations(
+                &current,
+                &new,
+                &page.status,
+                *check_subnet,
+                options,
+            );
+            Some((new, violations))
+        }
+        DesiredSource::DeviceEdit { edit, restore } => {
+            let new = edit.apply_to(&current);
+            let violations = device_edit::edit_violations(
+                target.address,
+                &current,
+                &new,
+                edit,
+                restore.as_ref(),
+                options,
+            );
+            Some((new, violations))
+        }
+        DesiredSource::Profile(_) | DesiredSource::Fixed(_) => None,
+    };
+    if let Some((new, violations)) = in_place {
+        entry.violations.extend(violations);
         entry.changes = diff(&current, &new);
         entry.new = Some(new);
         entry.device_status = Some(page.status);
@@ -366,7 +450,7 @@ fn build_entry(kind: PlanKind, input: PlanInput<'_>, options: &ValidationOptions
         ),
         DesiredSource::Fixed(desired) => (Ok(desired), None),
         // 위에서 따로 처리했다.
-        DesiredSource::Relink { .. } => return entry,
+        DesiredSource::Relink { .. } | DesiredSource::DeviceEdit { .. } => return entry,
     };
     match desired {
         Ok(desired) => {
@@ -402,7 +486,7 @@ fn build_entry(kind: PlanKind, input: PlanInput<'_>, options: &ValidationOptions
 }
 
 /// 탈리 여러 대를 함께 봐야 알 수 있는 문제(명세 N6, T2).
-fn cross_check(entries: &mut [PlanEntry], reserved: &[Ipv4Addr]) {
+fn cross_check(entries: &mut [PlanEntry], reserved: &[Ipv4Addr], renumbering: bool) {
     // 같은 주소가 대상 목록에 두 번.
     let mut by_address: BTreeMap<Ipv4Addr, Vec<usize>> = BTreeMap::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -494,6 +578,11 @@ fn cross_check(entries: &mut [PlanEntry], reserved: &[Ipv4Addr]) {
         }
     }
 
+    // 번호를 바꿀 수 있는 계획은 만든 뒤에 바꾼 뒤 번호로 따로 본다.
+    if renumbering {
+        return;
+    }
+
     // 탈리 번호 중복은 경고(같은 카메라에 탈리 두 대를 달 수도 있다).
     let mut by_number: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -517,7 +606,8 @@ fn cross_check(entries: &mut [PlanEntry], reserved: &[Ipv4Addr]) {
     }
 }
 
-/// 변경 전/후 차이. 장소 이동으로 바뀌는 네트워크 값만 비교한다.
+/// 변경 전/후 차이. 계획이 바꿀 수 있는 값만 비교한다: 기기 설정 변경의 번호·LED 막대 밝기와
+/// 장소 이동의 네트워크 값.
 fn diff(current: &TallySettings, new: &TallySettings) -> Vec<FieldChange> {
     let mut changes = Vec::new();
     let mut push = |field: &'static str, label: &'static str, before: String, after: String| {
@@ -531,6 +621,18 @@ fn diff(current: &TallySettings, new: &TallySettings) -> Vec<FieldChange> {
         }
     };
 
+    push(
+        field::TALLY_NO,
+        "탈리 번호",
+        current.tally_no.to_string(),
+        new.tally_no.to_string(),
+    );
+    push(
+        field::NEOPIXEL_BRIGHTNESS,
+        "LED 막대 밝기",
+        device_edit::brightness_text(current.neopixel_brightness),
+        device_edit::brightness_text(new.neopixel_brightness),
+    );
     push(
         field::SSID,
         "와이파이 이름",

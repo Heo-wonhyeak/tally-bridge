@@ -7,7 +7,15 @@
 //! - 값은 **엔티티를 풀지 않고 그대로** 읽는다(펌웨어가 이스케이프하지 않으므로 그것이 원문이다).
 //! - 값에 `"`가 들어가 속성이 깨진 흔적이 보이면 추측하지 않고 오류로 끝낸다.
 //! - 오류 메시지에는 읽은 **값을 넣지 않는다**(깨진 페이지에서는 비밀번호 조각일 수 있다).
+//! - 값을 읽는 칸(27칸의 입력칸·선택 상자)의 태그에서 속성 이름과 `=` 사이의 빈칸은 읽기 실패가 된다.
+//!   **알려진 한 곳만 예외다**: 원본 펌웨어 v3.3.3은 SSID 칸을
+//!   `<input type ="text"size="30"maxlength="30"name="ssid"value="…`로 낸다. 분석기를 느슨하게 하지 않고,
+//!   분석기에 넘기기 전에 그 머리 그대로인 하나뿐인 SSID 칸의 빈칸만 지운다([`normalize_ssid_quirk`]).
+//!   값을 읽는 다른 칸의 빈칸은 여전히 읽기 실패다. 값을 읽지 않는 태그(모르는 추가 칸, 고정 IP의 숨은
+//!   칸, 저장 버튼)의 빈칸은 예전부터 실패가 아니다(모르는 칸은 `name` 앞 빈칸이면 `extra_fields`에서
+//!   빠진다).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::Ipv4Addr;
@@ -206,6 +214,74 @@ pub struct TallyPage {
 
 /// 설정 페이지 HTML을 읽는다.
 pub fn parse_settings_page(html: &str) -> Result<TallyPage, PageError> {
+    // 알려진 한 곳(원본 v3.3.3의 SSID 칸)만 맞춘 글을 읽는다. 바꾼 횟수는 여기서는 쓰지 않는다.
+    let (html, _replaced) = normalize_ssid_quirk(html);
+    parse_normalized(&html)
+}
+
+// ───────────────────────── 알려진 한 곳 맞추기 ─────────────────────────
+
+/// 원본 펌웨어 v3.3.3이 내는 SSID 칸의 머리 전체(값을 여는 따옴표까지). `type`과 `=` 사이에 빈칸이
+/// 하나 있다.
+const SSID_QUIRK: &str = "<input type =\"text\"size=\"30\"maxlength=\"30\"name=\"ssid\"value=\"";
+/// 그 빈칸 하나를 지운 모양. 분석기는 이 모양만 읽는다.
+const SSID_QUIRK_FIXED: &str =
+    "<input type=\"text\"size=\"30\"maxlength=\"30\"name=\"ssid\"value=\"";
+
+/// 분석기가 SSID 입력칸으로 읽는 태그(`name`이 `ssid`인 `<input>`)가 시작하는 자리들.
+///
+/// [`Scan::new`]가 입력칸을 모으는 기준과 같다. 자리는 분석기([`tokenize`])가 정하므로 속성 값·
+/// 스크립트·주석 안에 든 글자는 들지 않는다.
+fn ssid_input_starts(html: &str) -> Vec<usize> {
+    tokenize(html)
+        .into_iter()
+        .filter_map(|node| match node {
+            Node::Open {
+                start, name, attrs, ..
+            } if name == "input" && attr(&attrs, "name") == Some(field::SSID) => Some(start),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 분석기에 넘길 글과 바꾼 횟수(0 또는 1)를 돌려준다.
+///
+/// 규칙은 하나다: 태그가 시작하는 자리에 정확히 [`SSID_QUIRK`]가 있고, 그 자리의 빈칸 하나를 지운
+/// 글([`SSID_QUIRK_FIXED`])에서 SSID 입력칸이 **그 태그 하나뿐**이면 그 글을 넘긴다. 그 밖에는 한
+/// 글자도 바꾸지 않는다.
+///
+/// - 그 머리로 시작하는 태그가 없으면 받은 글 그대로다(예전 분석기와 같은 글을 읽는다). 머리가 한
+///   글자라도 다르면 여기에 든다.
+/// - SSID 입력칸이 또 있으면(빈칸 없는 정상 칸, 같은 머리의 칸, 저장된 값이 만들어 넣은 칸) 원본
+///   펌웨어가 낸 모양이 아니므로 **하나도 바꾸지 않는다**. 그 페이지는 예전처럼 깨진 칸으로 걸린다.
+///
+/// 예전 분석기는 이 머리로 시작하는 태그를 언제나 깨진 SSID 입력칸으로 읽는다. 그래서
+/// - 예전 분석기가 읽던 페이지에는 그런 태그가 없다. 이 함수는 그 페이지를 건드리지 않는다.
+/// - 이 함수 때문에 새로 읽히는 페이지는, 하나뿐인 SSID 칸의 이 빈칸 하나만 지우면 예전 분석기가
+///   읽던 페이지뿐이다.
+fn normalize_ssid_quirk(html: &str) -> (Cow<'_, str>, usize) {
+    if !html.contains(SSID_QUIRK) {
+        return (Cow::Borrowed(html), 0);
+    }
+    let Some(at) = ssid_input_starts(html)
+        .into_iter()
+        .find(|&start| html.as_bytes()[start..].starts_with(SSID_QUIRK.as_bytes()))
+    else {
+        return (Cow::Borrowed(html), 0);
+    };
+    let fixed = format!(
+        "{}{SSID_QUIRK_FIXED}{}",
+        &html[..at],
+        &html[at + SSID_QUIRK.len()..]
+    );
+    if ssid_input_starts(&fixed) != [at] {
+        return (Cow::Borrowed(html), 0);
+    }
+    (Cow::Owned(fixed), 1)
+}
+
+/// [`normalize_ssid_quirk`]를 거친 글을 읽는다.
+fn parse_normalized(html: &str) -> Result<TallyPage, PageError> {
     let scan = Scan::new(html);
     let family = detect_firmware(scan.field_names()).ok_or(PageError::NotTallyPage)?;
     if !family.is_v3_2_or_newer() {
@@ -265,6 +341,8 @@ struct Attr<'a> {
 
 enum Node<'a> {
     Open {
+        /// 태그를 여는 `<`의 바이트 위치.
+        start: usize,
         name: String,
         attrs: Vec<Attr<'a>>,
         malformed: bool,
@@ -421,6 +499,7 @@ fn parse_open_tag(html: &str, start: usize) -> (Node<'_>, usize) {
     }
     (
         Node::Open {
+            start,
             name,
             attrs,
             malformed,
@@ -484,6 +563,7 @@ impl<'a> Scan<'a> {
                     name,
                     attrs,
                     malformed,
+                    ..
                 } => match name.as_str() {
                     "input" => {
                         if let Some(field_name) = attr(&attrs, "name") {
@@ -701,13 +781,37 @@ fn parse_leading_int(text: &str) -> Option<i32> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
-    /// 명세 §2.3·§3.1의 서술(압축된 속성, 선택 상자, 체크박스+숨은 필드, 상태표)로 만든 합성 페이지.
-    /// 실기에서 받은 페이지가 아니다(실기 대조는 README의 체크리스트).
+    /// 원본 v3.3.3 소스를 따라 재현한 페이지의 태그 모양(표 하나 안의 상태 줄과 폼, SSID 칸의
+    /// `type ="text"`, 체크박스의 `…"checked/>`, `</td>` 없는 ATEM 주소 줄)에 맞춘 합성 페이지.
+    /// 펌웨어 문자열을 옮긴 것이 아니고, 실기에서 받은 페이지도 아니다(실기 대조는 README의 체크리스트).
     const PAGE: &str = include_str!("../tests/fixtures/settings_page_v3_2plus.html");
+    /// 배터리 표시판(빨강만): 상태표에 `Battery voltage` 줄, 폼에 `batRed` 칸이 더 있다.
+    const BATTERY_RED: &str = include_str!("../tests/fixtures/settings_page_battery_red.html");
+    /// 배터리 표시판(빨강·초록): `batGreen` 칸도 있다.
+    const BATTERY_RED_GREEN: &str =
+        include_str!("../tests/fixtures/settings_page_battery_red_green.html");
+
+    /// 고정 IP 체크박스가 켜진 모양과 꺼진 모양.
+    const CHECKED: &str = "onchange=\"toggleStaticIPFields()\"checked/>";
+    const UNCHECKED: &str = "onchange=\"toggleStaticIPFields()\"/>";
+    /// 상태표의 "Static IP" 값 칸.
+    const STATUS_STATIC_TRUE: &str = "<td colspan=\"2\">True</td>";
+    const STATUS_STATIC_FALSE: &str = "<td colspan=\"2\">False</td>";
+
+    /// `from`이 정확히 한 번 나올 때만 바꾼다(바꿀 자리가 없어 시험이 헛도는 일을 막는다).
+    #[track_caller]
+    fn swap(html: &str, from: &str, to: &str) -> String {
+        assert_eq!(
+            html.matches(from).count(),
+            1,
+            "바꿀 자리가 하나가 아니다: {from}"
+        );
+        html.replace(from, to)
+    }
 
     #[test]
     fn parses_connected_page() {
@@ -760,11 +864,10 @@ mod tests {
     #[test]
     fn ap_mode_page_has_no_password_and_dhcp() {
         // 설정 AP로 접속했을 때: pwd가 비어 있고 고정 IP가 꺼져 있다.
-        let html = PAGE
-            .replace("value=\"fixture-pass-1234\"", "value=\"\"")
-            .replace("value=\"true\"checked", "value=\"true\"")
-            .replace("<td>True</td>", "<td>False</td>")
-            .replace("Connected to network", "Network not found");
+        let html = swap(PAGE, "value=\"fixture-pass-1234\"", "value=\"\"");
+        let html = swap(&html, CHECKED, UNCHECKED);
+        let html = swap(&html, STATUS_STATIC_TRUE, STATUS_STATIC_FALSE);
+        let html = swap(&html, "Connected to network", "Network not found");
         let page = parse_settings_page(&html).unwrap();
         assert_eq!(page.settings.wifi_password, None);
         assert!(!page.settings.static_ip);
@@ -1000,11 +1103,28 @@ mod tests {
     fn duplicated_field_with_different_values_is_ambiguous() {
         let html = PAGE.replace(
             "</form>",
-            "<input type=\"text\"name=\"ssid\"value=\"Other\"/></form>",
+            "<input type=\"text\"name=\"tName\"value=\"Other\"/></form>",
         );
         assert_eq!(
             parse_settings_page(&html).unwrap_err(),
             PageError::AmbiguousField {
+                field: "tName".into()
+            }
+        );
+        // SSID 칸이 둘인 경우: 빈칸 없는 모양의 페이지에서는 예전과 같이 어느 값인지 알 수 없다는 오류다.
+        let duplicate = "<input type=\"text\"name=\"ssid\"value=\"Other\"/></form>";
+        let plain = PAGE.replace(SSID_QUIRK, SSID_QUIRK_FIXED);
+        assert_ne!(plain, PAGE);
+        assert_eq!(
+            parse_settings_page(&plain.replace("</form>", duplicate)).unwrap_err(),
+            PageError::AmbiguousField {
+                field: "ssid".into()
+            }
+        );
+        // 실제 모양의 페이지에서는 SSID 입력칸이 둘이면 알려진 한 곳을 맞추지 않으므로 깨진 칸이다.
+        assert_eq!(
+            parse_settings_page(&PAGE.replace("</form>", duplicate)).unwrap_err(),
+            PageError::MalformedField {
                 field: "ssid".into()
             }
         );
@@ -1012,7 +1132,12 @@ mod tests {
 
     #[test]
     fn static_ip_mismatch_between_checkbox_and_status_is_an_error() {
-        let html = PAGE.replace("<td>True</td>", "<td>False</td>");
+        let html = swap(PAGE, STATUS_STATIC_TRUE, STATUS_STATIC_FALSE);
+        assert_eq!(
+            parse_settings_page(&html).unwrap_err(),
+            PageError::StaticIpMismatch
+        );
+        let html = swap(PAGE, CHECKED, UNCHECKED);
         assert_eq!(
             parse_settings_page(&html).unwrap_err(),
             PageError::StaticIpMismatch
@@ -1021,7 +1146,8 @@ mod tests {
 
     #[test]
     fn status_table_is_optional() {
-        let start = PAGE.find("<table class=\"s\"").unwrap();
+        // 상태 줄을 모두 뺀다(표 머리 줄과 폼만 남는다).
+        let start = PAGE.find("<tr><td>Connection Status:").unwrap();
         let end = PAGE.find("<form").unwrap();
         let html = format!("{}{}", &PAGE[..start], &PAGE[end..]);
         let page = parse_settings_page(&html).unwrap();
@@ -1033,9 +1159,10 @@ mod tests {
     #[test]
     fn script_content_is_skipped() {
         // 스크립트 안의 '<'와 따옴표가 태그·입력칸으로 읽히지 않는다.
-        let html = PAGE.replace(
-            "<body>",
-            "<script>if(a<b){x='<input name=\"ssid\"value=\"Fake\">'}</script><body>",
+        let html = swap(
+            PAGE,
+            "<style>",
+            "<script>if(a<b){x='<input name=\"ssid\"value=\"Fake\">'}</script><style>",
         );
         assert_eq!(
             parse_settings_page(&html).unwrap().settings.wifi_ssid,
@@ -1051,6 +1178,627 @@ mod tests {
             err,
             PageError::MissingField { .. } | PageError::MalformedField { .. }
         ));
+    }
+
+    // ───────── 실제 v3.3.3 모양: 속성 이름과 '=' 사이의 빈칸 ─────────
+
+    #[test]
+    fn real_page_shape_with_a_space_before_equals_parses() {
+        // 원본 v3.3.3은 SSID 칸만 `type ="text"`로 쓴다. 예전 분석기는 이것을 깨진 칸으로 봤다.
+        let ssid_input =
+            "<input type =\"text\"size=\"30\"maxlength=\"30\"name=\"ssid\"value=\"VisionHall-AP\"required/>";
+        for html in [PAGE, BATTERY_RED, BATTERY_RED_GREEN] {
+            assert_eq!(html.matches(ssid_input).count(), 1);
+            assert_eq!(
+                parse_settings_page(html).unwrap().settings.wifi_ssid,
+                "VisionHall-AP"
+            );
+        }
+        // 실제 모양의 나머지: 폼이 표 안에 있고, ATEM 주소 줄은 `</td>` 없이 끝나고, 숨은 칸에는
+        // `disabled`가 없다.
+        assert!(PAGE.contains("<tr><td><br></td></tr><form action=\"/save\"method=\"post\"><tr>"));
+        assert!(PAGE.contains("name=\"aIP4\"pattern=\"\\d{0,3}\"value=\"10\"required/></tr>"));
+        assert!(PAGE.contains(
+            "<input type=\"hidden\"id=\"staticIPHidden\"name=\"staticIP\"value=\"false\"/>"
+        ));
+    }
+
+    #[test]
+    fn dhcp_page_reads_unchecked_checkbox() {
+        let html = swap(PAGE, CHECKED, UNCHECKED);
+        let html = swap(&html, STATUS_STATIC_TRUE, STATUS_STATIC_FALSE);
+        let page = parse_settings_page(&html).unwrap();
+        assert!(!page.settings.static_ip);
+        assert_eq!(page.status.static_ip, Some(false));
+    }
+
+    #[test]
+    fn battery_pages_parse_and_list_the_battery_fields_as_extra() {
+        let original = parse_settings_page(PAGE).unwrap();
+        for (html, extra) in [
+            (BATTERY_RED, vec!["batRed"]),
+            (BATTERY_RED_GREEN, vec!["batGreen", "batRed"]),
+        ] {
+            assert!(
+                html.contains("<tr><td>Battery voltage:</td><td colspan=\"2\">3.95 V</td></tr>")
+            );
+            let page = parse_settings_page(html).unwrap();
+            assert_eq!(page.extra_fields, extra);
+            // 27칸의 값과 상태표는 원본 모양과 똑같이 읽힌다.
+            assert_eq!(page.settings, original.settings);
+            assert_eq!(page.status, original.status);
+            assert_eq!(page.firmware, FirmwareFamily::V3_2OrNewer);
+            // 저장 본문은 27칸이고 배터리 칸은 없다(보내지 않으므로 탈리의 현재값이 유지된다).
+            let body = crate::encode::encode_save_form(&page.settings);
+            let names: Vec<&str> = body
+                .expose()
+                .split('&')
+                .map(|pair| pair.split_once('=').unwrap().0)
+                .collect();
+            assert_eq!(names, field::all().collect::<Vec<_>>());
+            assert_eq!(names.len(), 27);
+            assert!(!body.expose().contains("bat"));
+        }
+        // 초록 기준을 정하지 않은 탈리는 칸이 비어 있다. 그래도 읽힌다.
+        let html = swap(
+            BATTERY_RED_GREEN,
+            "name=\"batGreen\"value=\"4.05\"",
+            "name=\"batGreen\"value=\"\"",
+        );
+        assert_eq!(
+            parse_settings_page(&html).unwrap().extra_fields,
+            vec!["batGreen", "batRed"]
+        );
+    }
+
+    // ───────── 알려진 한 곳: 원본 v3.3.3 SSID 칸의 `<input type ="text"…` ─────────
+
+    /// 값이 든 원본 모양의 SSID 칸 전체. fixture마다 정확히 한 번 나온다.
+    const SSID_INPUT: &str = "<input type =\"text\"size=\"30\"maxlength=\"30\"name=\"ssid\"value=\"VisionHall-AP\"required/>";
+    /// 원본 펌웨어가 다른 칸에는 내지 않는 짧은 조각(`type`과 `=` 사이의 빈칸).
+    const SHORT_QUIRK: &str = "<input type =\"text\"";
+
+    /// SSID 칸의 빈칸 하나만 없앤 사본. 예전(7b83c73) 분석기가 읽던 모양이다.
+    #[track_caller]
+    fn despaced(html: &str) -> String {
+        swap(html, SSID_QUIRK, SSID_QUIRK_FIXED)
+    }
+
+    /// 예전(7b83c73) 분석기의 판정. `parse_normalized`는 그 분석기 그대로다(정규화를 거치지 않는다).
+    fn head(html: &str) -> Result<TallyPage, PageError> {
+        parse_normalized(html)
+    }
+
+    /// 정규화가 한 글자도 바꾸지 않고 받은 글을 그대로 넘기는지. 그러면 판정은 예전 분석기의 것이다.
+    #[track_caller]
+    fn assert_untouched(html: &str) {
+        let (text, replaced) = normalize_ssid_quirk(html);
+        assert!(matches!(text, Cow::Borrowed(_)), "글을 새로 만들었다");
+        assert_eq!(text, html);
+        assert_eq!(replaced, 0);
+        assert_eq!(parse_settings_page(html), head(html));
+    }
+
+    /// 정규화가 SSID 칸의 빈칸 하나만 지우는지. 그러면 판정은 예전 분석기가 그 사본을 읽은 것이다.
+    #[track_caller]
+    fn assert_fixed_once(html: &str) {
+        let (text, replaced) = normalize_ssid_quirk(html);
+        assert_eq!(replaced, 1);
+        assert_eq!(text, despaced(html));
+        assert_eq!(text.len() + 1, html.len());
+        assert_eq!(parse_settings_page(html), head(&despaced(html)));
+    }
+
+    /// 탈리가 하듯 저장된 값을 이스케이프 없이 넣은 페이지. SSID는 상태표에도 찍힌다.
+    #[track_caller]
+    fn with_stored_value(page: &str, name: &str, stored: &str) -> String {
+        match name {
+            "tName" => swap(page, "value=\"tally-03\"", &format!("value=\"{stored}\"")),
+            "pwd" => swap(
+                page,
+                "value=\"fixture-pass-1234\"",
+                &format!("value=\"{stored}\""),
+            ),
+            "ssid" => {
+                let html = swap(
+                    page,
+                    "value=\"VisionHall-AP\"",
+                    &format!("value=\"{stored}\""),
+                );
+                swap(
+                    &html,
+                    "<td colspan=\"2\">VisionHall-AP</td>",
+                    &format!("<td colspan=\"2\">{stored}</td>"),
+                )
+            }
+            other => panic!("모르는 칸: {other}"),
+        }
+    }
+
+    fn malformed(name: &str) -> PageError {
+        PageError::MalformedField { field: name.into() }
+    }
+
+    #[test]
+    fn known_quirk_is_fixed_exactly_once_on_real_shape_pages() {
+        // 맞추는 바이트열은 원본 펌웨어가 내는 SSID 칸의 머리 전체(값을 여는 따옴표까지)다.
+        assert_eq!(
+            SSID_QUIRK,
+            "<input type =\"text\"size=\"30\"maxlength=\"30\"name=\"ssid\"value=\""
+        );
+        assert_eq!(
+            SSID_QUIRK_FIXED,
+            "<input type=\"text\"size=\"30\"maxlength=\"30\"name=\"ssid\"value=\""
+        );
+        assert!(SSID_INPUT.starts_with(SSID_QUIRK));
+        for html in [PAGE, BATTERY_RED, BATTERY_RED_GREEN] {
+            assert_eq!(html.matches(SSID_INPUT).count(), 1);
+            // 예전 분석기는 이 모양을 깨진 SSID 칸으로 본다.
+            assert_eq!(head(html).unwrap_err(), malformed("ssid"));
+            // 정규화는 그 한 곳의 빈칸 하나만 지우고, 읽은 결과는 예전 분석기가 그 사본을 읽은 것과 같다.
+            assert_fixed_once(html);
+            assert_eq!(
+                parse_settings_page(html).unwrap().settings.wifi_ssid,
+                "VisionHall-AP"
+            );
+        }
+    }
+
+    #[test]
+    fn pages_whose_ssid_input_never_had_the_blank_are_read_as_before() {
+        // SSID 칸에 처음부터 빈칸이 없는 페이지(예전 분석기가 읽던 모양)는 글자 하나 건드리지 않는다.
+        let plain = despaced(PAGE);
+        assert_untouched(&plain);
+        assert_eq!(
+            parse_settings_page(&plain).unwrap(),
+            parse_settings_page(PAGE).unwrap()
+        );
+        assert_untouched("");
+        assert_untouched("<html><body><h1>Router login</h1><input name=\"user\"></body></html>");
+        // 잘린 페이지(알려진 자리 앞에서 끊김).
+        assert_untouched(&PAGE[..PAGE.find("name=\"neoPxBright\"").unwrap()]);
+
+        // 그런 페이지의 다른 자리에 빈칸 낀 `<input type ="text"…`가 있어도 마찬가지다.
+        // 모두 예전 분석기와 같은 글을 읽고 같은 판정을 낸다.
+        // ① 폼 밖의 같은 이름 입력칸(속성 사이 빈칸): 예전처럼 깨진 SSID 칸으로 거부한다.
+        let html = swap(
+            &plain,
+            "</table>",
+            "<input type =\"text\" name=\"ssid\" value=\"VisionHall-AP\"></table>",
+        );
+        assert_untouched(&html);
+        assert_eq!(parse_settings_page(&html).unwrap_err(), malformed("ssid"));
+        // ② 폼 밖의 같은 이름 입력칸(속성이 붙은 모양, 다른 값): 예전 분석기는 이 태그를 칸으로 세지
+        //    않아 페이지를 읽었다. 지금도 읽고, 읽은 값도 같다.
+        let html = swap(
+            &plain,
+            "</table>",
+            "<input type =\"text\"name=\"ssid\"value=\"Other\"/></table>",
+        );
+        assert_untouched(&html);
+        assert_eq!(
+            parse_settings_page(&html).unwrap(),
+            parse_settings_page(&plain).unwrap()
+        );
+        // ③ 폼 밖에 원본 머리 그대로의 SSID 칸이 하나 더: 이미 다른 SSID 입력칸이 있으므로 고치지 않는다.
+        let html = swap(&plain, "</table>", &format!("{SSID_INPUT}</table>"));
+        assert_untouched(&html);
+        assert_eq!(parse_settings_page(&html).unwrap_err(), malformed("ssid"));
+        // ④ 저장된 비밀번호(62바이트)가 태그를 닫고 같은 이름·같은 값의 입력칸을 만든 경우.
+        //    고치면 잘린 비밀번호 `abcdefgh`가 읽힌다. 예전처럼 깨진 SSID 칸으로 거부한다.
+        let stored = "abcdefgh\"><input type =\"text\" name=\"ssid\" value=\"VisionHall-AP";
+        assert_eq!(stored.len(), 62);
+        let html = with_stored_value(&plain, "pwd", stored);
+        assert_untouched(&html);
+        let err = parse_settings_page(&html).unwrap_err();
+        assert_eq!(err, malformed("ssid"));
+        assert!(!err.to_string().contains("abcdefgh"));
+        // 그 조각의 빈칸만 지운 글이라면 예전 분석기가 잘린 비밀번호를 읽는다(그래서 지우지 않는다).
+        let if_fixed = swap(&html, SHORT_QUIRK, "<input type=\"text\"");
+        assert_eq!(
+            head(&if_fixed)
+                .unwrap()
+                .settings
+                .wifi_password
+                .unwrap()
+                .expose(),
+            "abcdefgh"
+        );
+    }
+
+    #[test]
+    fn other_whitespace_shapes_are_not_fixed() {
+        // 알려진 바이트열이 아니면 한 글자도 바꾸지 않는다. 판정은 예전 분석기 그대로다(읽기 실패).
+        let plain_tag = SSID_INPUT.replace("type =", "type=");
+        let cases = [
+            // `=` 앞뒤의 다른 공백 모양.
+            (SSID_INPUT.replace("type =", "type= "), malformed("ssid")),
+            (SSID_INPUT.replace("type =", "type = "), malformed("ssid")),
+            (SSID_INPUT.replace("type =", "type  ="), malformed("ssid")),
+            (SSID_INPUT.replace("type =", "type\t="), malformed("ssid")),
+            (SSID_INPUT.replace("type =", "type\n="), malformed("ssid")),
+            // 태그 이름 뒤의 다른 공백.
+            (
+                SSID_INPUT.replace("<input type", "<input  type"),
+                malformed("ssid"),
+            ),
+            (
+                SSID_INPUT.replace("<input type", "<input\ttype"),
+                malformed("ssid"),
+            ),
+            // 대소문자·따옴표·값이 다른 것.
+            (SSID_INPUT.replace("<input", "<INPUT"), malformed("ssid")),
+            (SSID_INPUT.replace("type =", "TYPE ="), malformed("ssid")),
+            (SSID_INPUT.replace("\"text\"", "'text'"), malformed("ssid")),
+            (
+                SSID_INPUT.replace("\"text\"", "\"TEXT\""),
+                malformed("ssid"),
+            ),
+            (SSID_INPUT.replace("\"text\"", "text "), malformed("ssid")),
+            // 머리의 나머지가 한 글자라도 다른 것(다른 빌드가 낼 법한 모양).
+            (
+                SSID_INPUT.replace("\"text\"size", "\"text\" size"),
+                malformed("ssid"),
+            ),
+            (
+                SSID_INPUT.replace("size=\"30\"", "size=\"32\""),
+                malformed("ssid"),
+            ),
+            (
+                SSID_INPUT.replace("maxlength=\"30\"", "maxlength=\"32\""),
+                malformed("ssid"),
+            ),
+            (
+                SSID_INPUT.replace("maxlength=\"30\"name", "maxlength=\"30\" name"),
+                malformed("ssid"),
+            ),
+            (
+                SSID_INPUT.replace("name=\"ssid\"value", "name=\"ssid\" value"),
+                malformed("ssid"),
+            ),
+            // 값을 여는 따옴표가 다르면 값이 뒤 칸을 삼킨다(비밀번호 칸이 없는 페이지가 된다).
+            (
+                SSID_INPUT.replace("value=\"", "value='"),
+                PageError::MissingField {
+                    field: "pwd".into(),
+                },
+            ),
+            // 다른 속성의 빈칸.
+            (plain_tag.replace("size=", "size ="), malformed("ssid")),
+            (plain_tag.replace("value=", "value ="), malformed("ssid")),
+            (plain_tag.replace("value=", "value= "), malformed("ssid")),
+            (SSID_INPUT.replace("value=", "value ="), malformed("ssid")),
+            // `name ="ssid"`는 칸 이름을 잃어 SSID 칸이 없는 페이지가 된다.
+            (
+                plain_tag.replace("name=", "name ="),
+                PageError::NotTallyPage,
+            ),
+            (
+                SSID_INPUT.replace("name=", "name ="),
+                PageError::NotTallyPage,
+            ),
+        ];
+        for (tag, expected) in cases {
+            assert!(!tag.starts_with(SSID_QUIRK), "{tag}");
+            let html = swap(PAGE, SSID_INPUT, &tag);
+            assert_untouched(&html);
+            assert_eq!(parse_settings_page(&html).unwrap_err(), expected, "{tag}");
+        }
+
+        // 값을 읽는 다른 칸에 빈칸이 있으면: SSID 칸의 한 곳만 맞추고, 그 칸은 예전처럼 걸린다.
+        let elsewhere = [
+            (
+                "<input type=\"text\"size=\"30\"maxlength=\"30\"name=\"tName\"",
+                "<input type =\"text\"size=\"30\"maxlength=\"30\"name=\"tName\"",
+                malformed("tName"),
+            ),
+            (
+                "<input type=\"number\"size=\"5\"min=\"1\"max=\"41\"name=\"tNo\"",
+                "<input type =\"number\"size=\"5\"min=\"1\"max=\"41\"name=\"tNo\"",
+                malformed("tNo"),
+            ),
+            (
+                "<input type=\"password\"size=\"30\"maxlength=\"30\"name=\"pwd\"",
+                "<input type =\"password\"size=\"30\"maxlength=\"30\"name=\"pwd\"",
+                malformed("pwd"),
+            ),
+            (
+                "name=\"tName\"value=\"tally-03\"",
+                "name=\"tName\"value =\"tally-03\"",
+                malformed("tName"),
+            ),
+            (
+                "<select name=\"tModeLED1\">",
+                "<select name =\"tModeLED1\">",
+                PageError::MissingField {
+                    field: "tModeLED1".into(),
+                },
+            ),
+            (
+                "<option value=\"1\"selected>Normal",
+                "<option value =\"1\"selected>Normal",
+                malformed("tModeLED1"),
+            ),
+            (
+                "<input id=\"staticIP\"type=\"checkbox\"",
+                "<input id=\"staticIP\"type =\"checkbox\"",
+                PageError::MissingField {
+                    field: "staticIP".into(),
+                },
+            ),
+        ];
+        for (from, to, expected) in elsewhere {
+            let html = swap(PAGE, from, to);
+            assert_fixed_once(&html);
+            assert_eq!(parse_settings_page(&html).unwrap_err(), expected, "{to}");
+        }
+    }
+
+    #[test]
+    fn blank_in_a_tag_whose_value_is_not_read_is_not_a_read_failure() {
+        // 읽기 실패로 드러나는 것은 값을 읽는 칸(27칸의 입력칸·선택 상자)의 빈칸이다. 값을 읽지 않는
+        // 태그의 빈칸은 예전 분석기와 똑같이 실패가 아니다(7b83c73부터 그렇다. 느슨해진 것이 아니다).
+        // 모르는 칸(배터리 표시판의 batRed)의 `name` 앞 빈칸: 그 칸이 extra_fields에서 빠질 뿐이다.
+        let html = swap(BATTERY_RED, "name=\"batRed\"", "name =\"batRed\"");
+        assert_fixed_once(&html);
+        let page = parse_settings_page(&html).unwrap();
+        assert!(page.extra_fields.is_empty());
+        assert_eq!(
+            page.settings,
+            parse_settings_page(BATTERY_RED).unwrap().settings
+        );
+        // 모르는 칸의 `name` 바로 앞 속성(step)의 빈칸: 뒤따르는 `name`이 앞 속성에 붙어 읽혀 이름을
+        // 잃는다. 이것도 그 칸이 extra_fields에서 빠질 뿐이다.
+        let html = swap(
+            BATTERY_RED,
+            "step=\"0.01\"name=\"batRed\"",
+            "step =\"0.01\"name=\"batRed\"",
+        );
+        assert_fixed_once(&html);
+        let page = parse_settings_page(&html).unwrap();
+        assert!(page.extra_fields.is_empty());
+        assert_eq!(
+            page.settings,
+            parse_settings_page(BATTERY_RED).unwrap().settings
+        );
+        // 모르는 칸의 `value` 속성 빈칸(이름 뒤): 이름은 그대로 extra_fields에 나온다.
+        let html = swap(
+            BATTERY_RED,
+            "name=\"batRed\"value=",
+            "name=\"batRed\"value =",
+        );
+        assert_fixed_once(&html);
+        assert_eq!(
+            parse_settings_page(&html).unwrap(),
+            parse_settings_page(BATTERY_RED).unwrap()
+        );
+        // 고정 IP의 숨은 칸(체크박스만 읽는다)과 저장 버튼.
+        for (from, to) in [
+            (
+                "<input type=\"hidden\"id=\"staticIPHidden\"",
+                "<input type =\"hidden\"id=\"staticIPHidden\"",
+            ),
+            (
+                "<input type=\"submit\"value=\"Save Changes\"/>",
+                "<input type =\"submit\"value=\"Save Changes\"/>",
+            ),
+        ] {
+            let html = swap(PAGE, from, to);
+            assert_fixed_once(&html);
+            assert_eq!(
+                parse_settings_page(&html).unwrap(),
+                parse_settings_page(PAGE).unwrap(),
+                "{to}"
+            );
+        }
+    }
+
+    #[test]
+    fn same_bytes_inside_values_scripts_and_comments_are_not_touched() {
+        // 작은따옴표 값 안: 온전한 값이다. 빈칸을 지우면 값이 달라지므로 건드리지 않는다.
+        let html = swap(
+            PAGE,
+            "name=\"tName\"value=\"tally-03\"",
+            &format!("name=\"tName\"value='{SSID_QUIRK}'"),
+        );
+        assert_eq!(html.matches(SSID_QUIRK).count(), 2);
+        let (text, replaced) = normalize_ssid_quirk(&html);
+        assert_eq!(replaced, 1);
+        // 진짜 SSID 칸(뒤쪽 것)만 고쳤다.
+        let genuine = html.rfind(SSID_QUIRK).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "{}{SSID_QUIRK_FIXED}{}",
+                &html[..genuine],
+                &html[genuine + SSID_QUIRK.len()..]
+            )
+        );
+        assert_eq!(
+            parse_settings_page(&html).unwrap().settings.tally_name,
+            SSID_QUIRK
+        );
+        // SSID 칸에 빈칸이 없는 페이지라면 값 안의 것 하나뿐이고, 그것은 태그 시작이 아니다.
+        let plain = text.into_owned();
+        assert_eq!(plain.matches(SSID_QUIRK).count(), 1);
+        assert_untouched(&plain);
+        assert_eq!(
+            parse_settings_page(&plain).unwrap().settings.tally_name,
+            SSID_QUIRK
+        );
+
+        // 탈리가 이스케이프 없이 넣은 저장값 안(큰따옴표 값이 일찍 끝난다): 태그 시작이 아니다.
+        for name in ["tName", "pwd"] {
+            let stored = format!("x{SSID_QUIRK}");
+            let html = with_stored_value(PAGE, name, &stored);
+            assert_eq!(html.matches(SSID_QUIRK).count(), 2);
+            let (text, replaced) = normalize_ssid_quirk(&html);
+            assert_eq!(replaced, 1, "{name}");
+            assert_eq!(text.len() + 1, html.len());
+            // 저장값 안의 것은 그대로 남아 있다.
+            assert_eq!(text.matches(&stored).count(), 1, "{name}");
+            assert_eq!(parse_settings_page(&html), head(&text), "{name}");
+            assert_eq!(
+                parse_settings_page(&html).unwrap_err(),
+                malformed(name),
+                "{name}"
+            );
+        }
+
+        // 스크립트와 주석 안.
+        for hidden in [
+            format!("<script>var s='{SSID_QUIRK}';</script><style>"),
+            format!("<!-- {SSID_QUIRK}Fake\"/> --><style>"),
+        ] {
+            let html = swap(PAGE, "<style>", &hidden);
+            assert_eq!(html.matches(SSID_QUIRK).count(), 2);
+            let (text, replaced) = normalize_ssid_quirk(&html);
+            assert_eq!(replaced, 1, "{hidden}");
+            assert_eq!(text.matches(hidden.as_str()).count(), 1, "{hidden}");
+            assert_eq!(
+                parse_settings_page(&html).unwrap(),
+                parse_settings_page(PAGE).unwrap(),
+                "{hidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_is_fixed_when_another_ssid_input_exists() {
+        // 원본 펌웨어는 SSID 입력칸을 하나만 낸다. 고친 글에 SSID 입력칸이 또 있으면 하나도 고치지 않는다.
+        // 원본 머리 그대로의 칸이 두 번(둘 다 태그 시작).
+        let html = swap(PAGE, "</table>", &format!("{SSID_INPUT}</table>"));
+        assert_untouched(&html);
+        assert_eq!(parse_settings_page(&html).unwrap_err(), malformed("ssid"));
+        // 빈칸 없는 같은 이름 입력칸이 따로 있는 경우(같은 값이어도).
+        let html = swap(
+            PAGE,
+            "</table>",
+            "<input type=\"text\"name=\"ssid\"value=\"VisionHall-AP\"/></table>",
+        );
+        assert_untouched(&html);
+        assert_eq!(parse_settings_page(&html).unwrap_err(), malformed("ssid"));
+
+        // 저장된 비밀번호가 태그를 닫고 같은 이름·같은 값의 입력칸을 만든 경우(실제 모양의 페이지).
+        let stored = "abcdefgh\"><input type =\"text\" name=\"ssid\" value=\"VisionHall-AP";
+        let html = with_stored_value(PAGE, "pwd", stored);
+        assert_untouched(&html);
+        let err = parse_settings_page(&html).unwrap_err();
+        assert_eq!(err, malformed("ssid"));
+        assert!(!err.to_string().contains("abcdefgh"));
+        // 'SSID 칸의 빈칸 하나만 없앤 사본'도 예전 분석기는 같은 이유로 거부한다.
+        assert_eq!(head(&despaced(&html)).unwrap_err(), malformed("ssid"));
+
+        // 저장된 값이 태그를 닫고 원본 머리 전체(60바이트)를 만들어 넣은 경우.
+        let stored = format!("\">{SSID_QUIRK}ab");
+        assert_eq!((SSID_QUIRK.len(), stored.len()), (60, 64));
+        let html = with_stored_value(PAGE, "pwd", &stored);
+        assert_eq!(html.matches(SSID_QUIRK).count(), 2);
+        assert_untouched(&html);
+        assert_eq!(parse_settings_page(&html).unwrap_err(), malformed("ssid"));
+    }
+
+    #[test]
+    fn short_quirk_made_by_a_stored_value_is_left_to_the_old_parser() {
+        // 저장된 값이 `<input type ="text"`로 시작하는 태그를 만들어도 원본 머리 전체가 아니면 건드리지
+        // 않는다. SSID 칸의 한 곳만 맞추고 나머지는 예전 분석기가 그 사본을 읽은 판정 그대로다.
+        // 비밀번호가 같은 이름(pwd)의 입력칸을 만든 경우: 예전처럼 깨진 칸이다.
+        let html = with_stored_value(
+            PAGE,
+            "pwd",
+            "abc\"><input type =\"text\" name=\"pwd\" value=\"abc",
+        );
+        assert_fixed_once(&html);
+        let err = parse_settings_page(&html).unwrap_err();
+        assert_eq!(err, malformed("pwd"));
+        assert!(!err.to_string().contains("abc"));
+
+        // 저장된 SSID가 그 조각이면 상태표의 글자 자리가 태그 시작이 된다. 그 태그는 고치지 않는다.
+        let html = with_stored_value(PAGE, "ssid", SHORT_QUIRK);
+        assert_eq!(html.matches(SHORT_QUIRK).count(), 3);
+        assert_eq!(html.matches(SSID_QUIRK).count(), 1);
+        assert_fixed_once(&html);
+        assert_eq!(parse_settings_page(&html).unwrap_err(), malformed("ssid"));
+
+        // 상태표 자리의 그 태그를 고치면 뒤따르는 작은따옴표가 페이지 끝까지 삼켜 '탈리가 아닌 페이지'가
+        // 되는 값. 그 태그는 고치지 않으므로 예전 분석기가 사본을 읽은 판정(깨진 SSID 칸) 그대로다.
+        let html = with_stored_value(PAGE, "ssid", "abc<input type =\"text\"='='");
+        assert_fixed_once(&html);
+        assert_eq!(parse_settings_page(&html).unwrap_err(), malformed("ssid"));
+    }
+
+    #[test]
+    fn only_the_one_blank_decides_what_is_newly_read() {
+        // 따옴표가 든 저장값을 세 칸(이름, SSID, 비밀번호)에 넣은 페이지마다:
+        // ① 실제 모양: 정규화한 글은 'SSID 칸의 빈칸 하나만 없앤 사본'과 글자 하나까지 같고, 그래서
+        //    판정(읽은 값 전부 또는 오류)도 예전 분석기가 그 사본을 읽은 것과 같다.
+        // ② SSID 칸에 처음부터 빈칸이 없는 모양: 한 글자도 바꾸지 않는다(예전 분석기와 같은 글).
+        // 같은 비교를 저장소 밖에서 더 긴 조합(426만 건)으로 돌린 결과는 README에 적었다.
+        let tokens = [
+            "\"",
+            " ",
+            "=",
+            "/",
+            ">",
+            "x",
+            "y",
+            "<br>",
+            "'",
+            "z=a",
+            "value",
+            "name",
+            "<b ",
+            "</td><td>",
+            "<input ",
+            "name=\"tNo\"",
+            "value=\"3",
+            "x = \"1\" ",
+            // 알려진 조각을 값이 만들어 넣는 경우.
+            "<input type =\"text\"",
+            "<input type =\"text\" name=\"ssid\" value=\"VisionHall-AP",
+        ];
+        let mut tails: Vec<String> = tokens.iter().map(|token| (*token).to_string()).collect();
+        for first in tokens {
+            for second in tokens {
+                tails.push(format!("{first}{second}"));
+            }
+        }
+        let plain = despaced(PAGE);
+        let (mut cases, mut fixed, mut read, mut rejected) = (0, 0, 0, 0);
+        for tail in tails.iter().filter(|tail| tail.contains('"')) {
+            let stored = format!("abc{tail}");
+            for name in ["tName", "ssid", "pwd"] {
+                // ② 빈칸 없는 모양.
+                assert_untouched(&with_stored_value(&plain, name, &stored));
+
+                // ① 실제 모양.
+                let html = with_stored_value(PAGE, name, &stored);
+                let reference = despaced(&html);
+                let (text, replaced) = normalize_ssid_quirk(&html);
+                let result = parse_settings_page(&html);
+                if replaced == 1 {
+                    assert_eq!(text, reference, "{name}: {stored}");
+                    assert_eq!(result, head(&reference), "{name}: {stored}");
+                    fixed += 1;
+                } else {
+                    // 고치지 않은 페이지는 예전 분석기 그대로라 읽히지 않는다(SSID 칸이 깨진 칸이다).
+                    assert!(matches!(text, Cow::Borrowed(_)), "{name}: {stored}");
+                    assert_eq!(result, head(&html), "{name}: {stored}");
+                    assert!(result.is_err(), "{name}: {stored}");
+                }
+                // 실제 모양 그대로는 예전 분석기가 하나도 읽지 못했다.
+                assert!(head(&html).is_err(), "{name}: {stored}");
+                cases += 1;
+                match result {
+                    Ok(_) => read += 1,
+                    Err(_) => rejected += 1,
+                }
+            }
+        }
+        assert_eq!(cases, 630);
+        assert!(fixed > 0 && fixed < cases, "{fixed} / {cases}");
+        // 대부분은 깨진 칸으로 거부된다. 읽히는 것은 예전 분석기도 읽던 것(README '남은 위험')뿐이다.
+        assert!(rejected > read && read > 0, "{read} / {rejected}");
     }
 
     #[test]

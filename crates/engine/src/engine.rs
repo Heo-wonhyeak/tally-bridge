@@ -19,19 +19,22 @@ use crate::addrwatch::{self, WatchCtx, WatchShared, MAX_WATCHED};
 use crate::atem_client::{self, AtemShared, ClientCtx, TargetSpec};
 use crate::config::{self, normalize_table, profile_key, Config};
 use crate::defaults::{
-    clamp_signal_poll_secs, Timings, DEFAULT_ADDRESS_WATCH_INTERVAL, DEFAULT_MODE,
-    LINK_MIN_PEER_PROTO, LINK_PORT, LINK_PROTO_VERSION, MAX_TALLY_CLIENTS, SIGNAL_POLL_GAP,
-    TALLY_PORT, TALLY_SLOTS, TALLY_WEB_PORT,
+    clamp_diag_count, clamp_diag_interval_ms, clamp_signal_poll_secs, Timings,
+    DEFAULT_ADDRESS_WATCH_INTERVAL, DEFAULT_MODE, LINK_MIN_PEER_PROTO, LINK_PORT,
+    LINK_PROTO_VERSION, MAX_TALLY_CLIENTS, SIGNAL_POLL_GAP, TALLY_PORT, TALLY_SLOTS,
+    TALLY_WEB_PORT,
 };
 use crate::discovery::{self, DiscoveryShared};
 use crate::link::{self, LinkIdentity, LinkShared, LinkSpec};
-use crate::mixer::{identity_table, MapTable, Mixer};
+use crate::mixer::{identity_table, run_test_timer, MapTable, Mixer};
 use crate::model::{
-    AddressWatchStatus, AtemState, AtemStatus, AtemTarget, Command, DiscoveryStatus, Event,
+    AddressWatchStatus, AtemState, AtemStatus, AtemTarget, Command, CommandOutcome, DiagRefusal,
+    DiagStarted, DiscoveryStatus, Event, IdentifyRefusal, IdentifyStarted, IdentifyStatus,
     LinkStatus, LinkTarget, MappingStatus, Mode, NetworkStatus, ProfileMatch, ProfileSummary,
-    ServerStatus, Snapshot, TallyClientStatus, TallyDeviceStatus, TargetOrigin,
+    ServerStatus, Snapshot, TallyClientStatus, TallyDeviceStatus, TallyPick, TargetOrigin,
 };
 use crate::netwatch::{self, NetShared};
+use crate::overlay::Slot;
 use crate::signal::{self, SignalCtx, SignalShared};
 use crate::tally_server::{self, BindSpec, ServerCtx, ServerShared};
 use crate::util::{age_ms, lock, unix_ms_now, Clock};
@@ -217,6 +220,93 @@ pub enum EngineError {
     /// 이 실행에서는 그 주소에서 받을 수 없다(시뮬레이터 모드는 이 PC 주소로만).
     #[error("시뮬레이터 모드에서는 이 PC의 주소로만 받습니다. {0} 은(는) 이 PC 주소가 아닙니다.")]
     LinkTargetNotAllowed(String),
+    /// '불 켜 보기'를 시작하지 않았다.
+    #[error("{0}")]
+    Identify(IdentifyRefusal),
+    /// '색 진단'을 시작하지 않았다.
+    #[error("{0}")]
+    Diag(DiagRefusal),
+    /// 탈리 목록에 없는 주소다(접속한 적이 없거나 기록이 지워졌다). 번호 변경 알림을 받지 않았다.
+    #[error("{0}은(는) 탈리 목록에 없는 주소라 번호 변경 알림을 받지 못했습니다. 탈리가 접속한 뒤 다시 알리세요.")]
+    UnknownTally(Ipv4Addr),
+}
+
+/// 시험 신호를 보낼 탈리 번호를 정하지 못한 이유.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickError {
+    NotConnected,
+    NumberUnknown,
+    NumberOutOfRange,
+}
+
+/// 탈리 목록에서 시험 신호를 얹을 번호와, 접속해 있고 그 번호인 탈리 대수를 정한다.
+///
+/// - IP로 고르면 접속해 있는 그 탈리의 지금 아는 번호를 쓴다. 접속해 있지 않으면 거부, 번호를 아직 모르면 거부.
+/// - 번호는 1~40만 받는다(41은 칸이 없다).
+fn pick_slot_from(
+    devices: &[crate::tally_server::DeviceRow],
+    target: TallyPick,
+) -> Result<(Slot, u32), PickError> {
+    let connected = || devices.iter().filter(|device| device.active_sessions > 0);
+    let tally_no = match target {
+        TallyPick::Number(tally_no) => tally_no,
+        TallyPick::Ip(ip) => connected()
+            .find(|device| device.ip == ip)
+            .ok_or(PickError::NotConnected)?
+            .number
+            .tally_no
+            .ok_or(PickError::NumberUnknown)?,
+    };
+    let slot = Slot::new(tally_no).ok_or(PickError::NumberOutOfRange)?;
+    Ok((slot, same_number_in(devices, tally_no)))
+}
+
+/// 시험 상태에 "지금 접속해 있고 그 번호인 탈리 대수"를 채운다(탈리 목록은 엔진이 안다). `count`는 번호를
+/// 받아 그 대수를 돌려준다.
+fn fill_same_number(
+    identify: &mut IdentifyStatus,
+    diag: &mut crate::model::DiagStatus,
+    count: impl Fn(u8) -> u32,
+) {
+    if let Some(active) = identify.active.as_mut() {
+        active.same_number = count(active.tally_no);
+    }
+    if let Some(sweep) = identify.sweep.as_mut() {
+        for item in &mut sweep.items {
+            item.same_number = count(item.tally_no);
+        }
+    }
+    if let Some(running) = diag.running.as_mut() {
+        running.same_number = count(running.tally_no);
+    }
+}
+
+/// 탈리 목록에서 접속해 있고 번호가 `tally_no`인 탈리 대수.
+fn same_number_in(devices: &[crate::tally_server::DeviceRow], tally_no: u8) -> u32 {
+    devices
+        .iter()
+        .filter(|device| device.active_sessions > 0 && device.number.tally_no == Some(tally_no))
+        .count() as u32
+}
+
+impl From<PickError> for IdentifyRefusal {
+    fn from(error: PickError) -> IdentifyRefusal {
+        match error {
+            PickError::NotConnected => IdentifyRefusal::NotConnected,
+            PickError::NumberUnknown => IdentifyRefusal::NumberUnknown,
+            PickError::NumberOutOfRange => IdentifyRefusal::NumberOutOfRange,
+        }
+    }
+}
+
+impl From<PickError> for DiagRefusal {
+    fn from(error: PickError) -> DiagRefusal {
+        match error {
+            PickError::NotConnected => DiagRefusal::NotConnected,
+            PickError::NumberUnknown => DiagRefusal::NumberUnknown,
+            PickError::NumberOutOfRange => DiagRefusal::NumberOutOfRange,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -511,11 +601,11 @@ impl Inner {
                 active.iter().map(|d| d.active_sessions).sum::<u32>(),
                 active
                     .iter()
-                    .filter_map(|d| d.tally_no)
+                    .filter_map(|d| d.number.tally_no)
                     .collect::<Vec<u8>>(),
                 active
                     .iter()
-                    .filter(|d| d.tally_no.is_none())
+                    .filter(|d| d.number.tally_no.is_none())
                     .map(|d| d.active_sessions)
                     .sum::<u32>(),
             )
@@ -541,8 +631,9 @@ impl Inner {
             self.set_link(None, None, 0);
         }
         *lock(&self.active) = None;
-        // 대상이 바뀌는 순간 예전 장비의 상태로 불이 켜져 있지 않게 먼저 끈다.
-        self.mixer.reset_upstream();
+        // 대상이 바뀌는 순간 예전 장비의 상태로 불이 켜져 있지 않게 먼저 끈다. 대상이 생기면 믹서가 같은 잠금
+        // 안에서 '색 진단'을 먼저 끝낸다(이 함수가 돌아온 뒤 게시되는 프레임에 진단 색이 없다).
+        self.mixer.set_atem_target(target.is_some());
         self.target_tx.send_modify(|spec| {
             spec.target = target;
             spec.origin = origin;
@@ -1316,58 +1407,258 @@ impl EngineHandle {
         });
     }
 
-    /// 직렬화된 명령을 실행한다(Tauri 명령 하나로 받을 때 쓴다).
+    /// 시험을 시작하지 못한 이유를 돌려준다. 엔진이 내려가는 중이라 거절된 것이면 그렇게 알린다.
+    fn refused(&self, error: EngineError) -> EngineError {
+        if self.inner.is_shutting_down() {
+            EngineError::ShuttingDown
+        } else {
+            error
+        }
+    }
+
+    /// '불 켜 보기': 탈리 번호 하나의 칸에 초록(프리뷰)을 0.4초 켬/0.4초 끔으로 5번 깜빡이고 스스로 끝난다.
+    ///
+    /// - 이 PC의 탈리로 가는 프레임에만 얹는다. 스냅샷의 `tally`, 이벤트, 두 대 연결로 보내는 값은 그대로 실제
+    ///   값이다. 받는 PC에서도 그 PC의 탈리에만 동작하고 보내는 PC로는 아무것도 보내지 않는다.
+    /// - 더하는 것은 프리뷰 비트뿐이다(송출 비트를 만드는 길이 없다).
+    /// - 그 번호가 지금 실제 송출·프리뷰면 거부한다. 깜빡이는 도중 그렇게 되면 그 순간 끝난다.
+    /// - 한 번에 하나: 다른 번호를 깜빡이던 중이면 그것은 그만둔다. 번호가 같은 탈리는 모두 깜빡인다
+    ///   (응답의 `same_number`).
+    pub fn identify_start(&self, target: TallyPick) -> Result<IdentifyStarted, EngineError> {
+        let _command = lock(&self.inner.command_lock);
+        if self.inner.is_shutting_down() {
+            return Err(EngineError::ShuttingDown);
+        }
+        // 탈리 목록 잠금을 쥔 채 번호를 찾고 시작한다. 탈리 서버는 번호를 버리면 목록을 먼저 게시하고 그다음에
+        // 믹서에 알리므로, 옛 번호로 시작한 깜빡임이 그 알림 뒤에 남는 일이 없다(잠금 순서: 명령 → 탈리 목록 → 믹서).
+        let server = lock(&self.inner.server.inner);
+        let (slot, same_number) = pick_slot_from(&server.devices, target)
+            .map_err(|error| EngineError::Identify(error.into()))?;
+        self.inner
+            .mixer
+            .identify_start(slot)
+            .map_err(|refusal| self.refused(EngineError::Identify(refusal)))?;
+        drop(server);
+        Ok(IdentifyStarted {
+            tally_no: slot.number(),
+            same_number,
+        })
+    }
+
+    /// '차례로 모두 켜 보기': 번호 순서로 하나씩 깜빡인다. `numbers`가 없으면 접속 중인 탈리의 아는 번호(1~40)
+    /// 전부다. 차례가 왔을 때 실제 송출·프리뷰인 번호는 건너뛴다. 진행은 스냅샷 `identify.sweep`에 나온다.
+    pub fn identify_all_start(
+        &self,
+        numbers: Option<&[u8]>,
+    ) -> Result<IdentifyStatus, EngineError> {
+        let _command = lock(&self.inner.command_lock);
+        if self.inner.is_shutting_down() {
+            return Err(EngineError::ShuttingDown);
+        }
+        let server = lock(&self.inner.server.inner);
+        let slots: Vec<Slot> = match numbers {
+            Some(numbers) => numbers
+                .iter()
+                .map(|tally_no| {
+                    Slot::new(*tally_no)
+                        .ok_or(EngineError::Identify(IdentifyRefusal::NumberOutOfRange))
+                })
+                .collect::<Result<_, _>>()?,
+            None => server
+                .devices
+                .iter()
+                .filter(|device| device.active_sessions > 0)
+                .filter_map(|device| device.number.tally_no.and_then(Slot::new))
+                .collect(),
+        };
+        // 돌려주는 상태는 믹서가 시작을 게시한 잠금 안에서 복사한 것이다(잠금을 푼 뒤 다시 읽으면 그 사이의 게시가
+        // 섞인다). 같은 번호 대수는 아직 쥐고 있는 탈리 목록에서 채운다.
+        let (mut identify, mut diag) = self
+            .inner
+            .mixer
+            .identify_sweep_start(slots, self.inner.clock)
+            .map_err(|refusal| self.refused(EngineError::Identify(refusal)))?;
+        fill_same_number(&mut identify, &mut diag, |tally_no| {
+            same_number_in(&server.devices, tally_no)
+        });
+        drop(server);
+        Ok(identify)
+    }
+
+    /// '불 켜 보기'(차례로 모두 포함)를 멈춘다. 멈춘 것이 있었으면 참.
+    pub fn identify_stop(&self) -> bool {
+        let _command = lock(&self.inner.command_lock);
+        self.inner.mixer.identify_stop()
+    }
+
+    /// '색 진단': 탈리 번호 하나의 칸에 초록 → 빨강 → 꺼짐을 `interval_ms`(기본 1000, 200~10000) 간격으로
+    /// `count`번(기본 300, 1~10000) 게시한다. 다른 칸은 꺼짐 그대로다.
+    ///
+    /// ATEM 접속 대상이 정해져 있지 않고 다른 TallyBridge에서 받지도 않을 때만 시작한다(이때 실제 프레임은 모두
+    /// 꺼져 있다). ATEM 대상을 정하거나 받기를 시작하는 명령은 같은 잠금 안에서 진단을 먼저 끝낸다.
+    pub fn diag_start(
+        &self,
+        target: TallyPick,
+        interval_ms: Option<u32>,
+        count: Option<u32>,
+    ) -> Result<DiagStarted, EngineError> {
+        let _command = lock(&self.inner.command_lock);
+        if self.inner.is_shutting_down() {
+            return Err(EngineError::ShuttingDown);
+        }
+        if self.inner.target_tx.borrow().target.is_some() || self.inner.receiving() {
+            return Err(EngineError::Diag(DiagRefusal::SourceConnected));
+        }
+        let server = lock(&self.inner.server.inner);
+        let (slot, same_number) = pick_slot_from(&server.devices, target)
+            .map_err(|error| EngineError::Diag(error.into()))?;
+        let interval_ms = clamp_diag_interval_ms(interval_ms);
+        let count = clamp_diag_count(count);
+        // 믹서도 자기 잠금 안에서 출처가 없는지 다시 본다.
+        self.inner
+            .mixer
+            .diag_start(slot, Duration::from_millis(u64::from(interval_ms)), count)
+            .map_err(|refusal| self.refused(EngineError::Diag(refusal)))?;
+        drop(server);
+        Ok(DiagStarted {
+            tally_no: slot.number(),
+            same_number,
+            interval_ms,
+            count,
+        })
+    }
+
+    /// '색 진단'을 멈춘다. 멈춘 것이 있었으면 참.
+    pub fn diag_stop(&self) -> bool {
+        let _command = lock(&self.inner.command_lock);
+        self.inner.mixer.diag_stop()
+    }
+
+    /// 이 탈리의 번호를 바꿨다고 알린다. `new_number`는 바꾼 새 번호다(모르면 `None`). 알림을 받았으면 참.
+    ///
+    /// **이 함수가 돌아온 때** 그 탈리의 번호는 이미 '모름'이다: 탈리 목록 잠금 안에서 번호를 버리고, 그 번호를
+    /// 깜빡이던 '불 켜 보기'를 끝내고, 이벤트를 낸다(다른 칸으로 옮기지 않는다). 그래서 이 뒤에 그 탈리(IP)로
+    /// 시작하는 불 켜 보기·색 진단은 옛 번호를 쓰지 못한다(다시 읽을 때까지 거부). 다시 읽기는 탈리 서버가 바로
+    /// 내보낸다. 다만 알던 번호와 `new_number` 가운데 어느 칸이든 실제 값으로 송출 중이면 송출이 끝난 뒤에 읽는다.
+    ///
+    /// **탈리 목록에 그 주소의 줄이 없으면 받지 않고 거짓을 돌려준다**(접속한 적이 없거나, 기록 한도로 밀려났거나,
+    /// 탈리 서버가 방금 다시 떴다). 이때 `new_number`는 어디에도 남지 않는다. 그 탈리가 접속하면 번호를 한 번도
+    /// 모른 탈리로서 접속 뒤 한 번 읽는다. 새 번호를 송출 판정에 쓰게 하려면 그 탈리가 목록에 보인 뒤(접속 이벤트
+    /// 뒤) 다시 알린다.
+    pub fn tally_number_changed(&self, ip: Ipv4Addr, new_number: Option<u8>) -> bool {
+        {
+            let mut server = lock(&self.inner.server.inner);
+            if server.device(ip).is_none() {
+                return false;
+            }
+            if let Some(tally_no) =
+                server.forget_number(ip, Instant::now(), Duration::ZERO, new_number)
+            {
+                // 목록 잠금을 쥔 채 끝내고 알린다(잠금 순서: 탈리 목록 → 믹서). 번호를 버린 것과 그 번호의 깜빡임
+                // 종료 사이에 다른 시작이 끼어들지 못하고, 번호 이벤트는 상태가 바뀐 순서대로 나간다(탈리 서버도
+                // 번호 이벤트를 이 잠금 안에서 낸다).
+                self.inner.mixer.tally_number_changed(tally_no);
+                self.inner.emit(Event::TallyNumberForgotten { ip });
+            }
+        }
+        self.inner.server.nudge();
+        true
+    }
+
+    /// 직렬화된 명령을 실행한다(Tauri 명령 하나로 받을 때 쓴다). 결과 값은 버린다.
     pub fn execute(&self, command: Command) -> Result<(), EngineError> {
+        self.execute_detailed(command).map(|_| ())
+    }
+
+    /// [`Self::execute`]와 같은 일을 하고 명령의 결과를 돌려준다. '불 켜 보기'·'색 진단' 시작 명령은 메서드가
+    /// 계산한 시작 결과(시작한 순간의 번호, 같은 번호 대수, 적용한 간격·횟수)를 그대로 싣는다. 스냅샷의 값은
+    /// 조회한 때의 값이라 이것을 대신하지 못한다.
+    pub fn execute_detailed(&self, command: Command) -> Result<CommandOutcome, EngineError> {
         match command {
-            Command::Connect { address } => self.connect(&address).map(|_| ()),
+            Command::Connect { address } => self.connect(&address).map(|_| CommandOutcome::Done),
             Command::Disconnect => {
                 self.disconnect();
-                Ok(())
+                Ok(CommandOutcome::Done)
             }
             Command::SetMode { mode } => {
                 self.set_mode(mode);
-                Ok(())
+                Ok(CommandOutcome::Done)
             }
-            Command::SetMapping { table, profile_key } => {
-                self.set_mapping(&table, profile_key.as_deref())
+            Command::SetMapping { table, profile_key } => self
+                .set_mapping(&table, profile_key.as_deref())
+                .map(|()| CommandOutcome::Done),
+            Command::SetMappingEntry { slot, input } => self
+                .set_mapping_entry(slot, input)
+                .map(|()| CommandOutcome::Done),
+            Command::ResetMapping => self.reset_mapping().map(|()| CommandOutcome::Done),
+            Command::DeleteProfile { key } => {
+                self.delete_profile(&key).map(|()| CommandOutcome::Done)
             }
-            Command::SetMappingEntry { slot, input } => self.set_mapping_entry(slot, input),
-            Command::ResetMapping => self.reset_mapping(),
-            Command::DeleteProfile { key } => self.delete_profile(&key),
             Command::SetBindInterface { ip } => {
                 self.set_bind_interface(ip);
-                Ok(())
+                Ok(CommandOutcome::Done)
             }
             Command::SetAutoConnect { enabled } => {
                 self.set_auto_connect(enabled);
-                Ok(())
+                Ok(CommandOutcome::Done)
             }
             Command::SetSignalPoll { seconds } => {
                 self.set_signal_poll(seconds);
-                Ok(())
+                Ok(CommandOutcome::Done)
             }
             Command::SetAddressWatch { addresses } => {
                 self.set_address_watch(&addresses);
-                Ok(())
+                Ok(CommandOutcome::Done)
             }
-            Command::ConnectLink { address } => self.connect_link(&address).map(|_| ()),
-            Command::KickLinkReceiver { ip, port } => self.kick_link_receiver(ip, port).map(|_| ()),
+            Command::ConnectLink { address } => {
+                self.connect_link(&address).map(|_| CommandOutcome::Done)
+            }
+            Command::KickLinkReceiver { ip, port } => self
+                .kick_link_receiver(ip, port)
+                .map(|_| CommandOutcome::Done),
             Command::SetLinkLabels { labels, device_key } => {
                 self.set_link_labels(device_key.as_deref(), &labels);
-                Ok(())
+                Ok(CommandOutcome::Done)
             }
             Command::SetLinkName { name } => {
                 self.set_link_name(&name);
-                Ok(())
+                Ok(CommandOutcome::Done)
             }
             Command::SetLinkSend { enabled } => {
                 self.set_link_send(enabled);
-                Ok(())
+                Ok(CommandOutcome::Done)
+            }
+            Command::IdentifyStart { target } => self
+                .identify_start(target)
+                .map(CommandOutcome::IdentifyStarted),
+            Command::IdentifyAllStart { numbers } => self
+                .identify_all_start(numbers.as_deref())
+                .map(CommandOutcome::IdentifyAllStarted),
+            Command::IdentifyStop => Ok(CommandOutcome::Stopped {
+                was_running: self.identify_stop(),
+            }),
+            Command::DiagStart {
+                target,
+                interval_ms,
+                count,
+            } => self
+                .diag_start(target, interval_ms, count)
+                .map(CommandOutcome::DiagStarted),
+            Command::DiagStop => Ok(CommandOutcome::Stopped {
+                was_running: self.diag_stop(),
+            }),
+            Command::TallyNumberChanged { ip, new_number } => {
+                if self.tally_number_changed(ip, new_number) {
+                    Ok(CommandOutcome::Done)
+                } else {
+                    // 받지 못한 알림을 성공으로 돌려주지 않는다(알려 준 새 번호가 어디에도 남지 않는다).
+                    Err(EngineError::UnknownTally(ip))
+                }
             }
         }
     }
 
-    /// 지금 탈리에게 보내는 플래그 40개.
+    /// 지금의 탈리 플래그 40개(실제 값. '불 켜 보기'·'색 진단'의 시험 신호는 들어 있지 않다).
     pub fn tally(&self) -> Vec<u8> {
         self.inner.mixer.frame().to_vec()
     }
@@ -1436,7 +1727,7 @@ impl EngineHandle {
                     .iter()
                     .map(|d| TallyDeviceStatus {
                         ip: d.ip,
-                        tally_no: d.tally_no,
+                        tally_no: d.number.tally_no,
                         active_sessions: d.active_sessions,
                         connect_count: d.connects,
                         disconnect_count: d.disconnects,
@@ -1511,6 +1802,15 @@ impl EngineHandle {
                 changed_since_start: n.changed_since_start,
             }
         };
+        // 실제 40칸과 시험 진행 상태는 믹서의 한 잠금 안에서 함께 읽는다(서로 다른 시점의 값이 섞이지 않게).
+        let (real, mut identify, mut diag) = inner.mixer.view(clock);
+        fill_same_number(&mut identify, &mut diag, |tally_no| {
+            server
+                .devices
+                .iter()
+                .filter(|device| device.active_sessions > 0 && device.tally_no == Some(tally_no))
+                .count() as u32
+        });
 
         Snapshot {
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1519,7 +1819,7 @@ impl EngineHandle {
             default_mode: DEFAULT_MODE,
             atem,
             server,
-            tally: inner.mixer.frame().to_vec(),
+            tally: real.to_vec(),
             mapping,
             profiles,
             discovery,
@@ -1580,6 +1880,8 @@ impl EngineHandle {
                         .map(|row| link::source_view(row, clock, now)),
                 }
             },
+            identify,
+            diag,
         }
     }
 }
@@ -1685,6 +1987,10 @@ impl Engine {
         let link_send_enabled = options.link_send.unwrap_or(config.link_send);
         if link_spec.target.is_some() {
             mixer.set_from_link(true, 0);
+        }
+        if target_spec.target.is_some() {
+            // 저장된 ATEM 대상으로 시작한다: 믹서도 처음부터 '출처 있음'으로 안다(색 진단 시작 조건).
+            mixer.set_atem_target(true);
         }
         // 설치 식별 번호: 처음 실행 때 만들어 저장한다(같은 PC의 재시작을 상대가 알아본다).
         let new_install = config.install_id.is_none();
@@ -1822,7 +2128,8 @@ impl Engine {
                 shared: inner.link.clone(),
                 identity: link_identity.clone(),
                 port,
-                frame_rx: frame_rx.clone(),
+                // 실제 값이 바뀔 때만 깨운다. 시험 신호('불 켜 보기'·'색 진단')는 받는 PC로 가지 않는다.
+                frame_rx: mixer.subscribe_real(),
                 events: events.clone(),
                 timings: options.timings.clone(),
                 state,
@@ -1882,9 +2189,18 @@ impl Engine {
         spawn_supervised(&runtime, "link-client", move || {
             link::client::run(link_client.clone(), link_rx.clone())
         });
+        // 시험 신호의 진행(깜빡임, 진단 단계)은 믹서 타이머가 시각에 따라 프레임을 다시 게시해서 움직인다.
+        // 죽으면 켬 구간의 프레임이 남을 수 있으므로 다시 띄운다.
+        {
+            let mixer = mixer.clone();
+            spawn_supervised(&runtime, "tally-test-timer", move || {
+                run_test_timer(mixer.clone())
+            });
+        }
         let server_ctx = ServerCtx {
             shared: inner.server.clone(),
             frame_rx,
+            mixer: mixer.clone(),
             bind_rx,
             events: events.clone(),
             timings: options.timings.clone(),
@@ -1954,6 +2270,8 @@ impl Engine {
             // 자동 연결이나 다른 명령이 ①과 ② 사이에 끼어들지 못하게 한 번에 처리한다.
             let _command = lock(&inner.command_lock);
             inner.shutting_down.store(true, Ordering::SeqCst);
+            // 시험 신호를 끝내고 실제 값을 게시한다(아래에서 출처를 끊으면 그 실제 값도 모두 꺼짐이 된다).
+            inner.mixer.close_tests();
             inner.set_target(None, None);
             inner.set_link(None, None, 0);
         }
@@ -1982,7 +2300,13 @@ impl Drop for Engine {
             .inner
             .shutting_down
             .store(true, Ordering::SeqCst);
+        // 시험 신호('불 켜 보기'·'색 진단')를 끝내고 마지막 게시를 실제 값으로 한다. 끝낸 시험이 있었으면 그
+        // 프레임을 탈리 서버가 내보낼 틈을 잠깐 준다(도착은 보장하지 못한다. 정상 종료는 `shutdown`을 쓴다).
+        let ended = self.handle.inner.mixer.close_tests();
         if let Some(runtime) = self.runtime.take() {
+            if ended {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             // 비동기 문맥에서 버려져도 panic하지 않게 기다리지 않고 내린다.
             runtime.shutdown_background();
         }
@@ -2629,6 +2953,283 @@ mod tests {
         assert_eq!(engine.snapshot().link.departed.len(), 1);
         engine.set_link_send(false);
         assert!(engine.snapshot().link.departed.is_empty());
+    }
+
+    fn device(last: u8, tally_no: Option<u8>, sessions: u32) -> crate::tally_server::DeviceRow {
+        let ip = Ipv4Addr::new(192, 168, 10, last);
+        crate::tally_server::DeviceRow {
+            number: tally_no
+                .map(crate::tally_server::NumberState::known)
+                .unwrap_or_default(),
+            active_sessions: sessions,
+            connects: 1,
+            ..crate::tally_server::DeviceRow::new(ip)
+        }
+    }
+
+    #[test]
+    fn test_target_is_a_tally_number_between_1_and_40() {
+        let devices = vec![
+            device(11, Some(3), 1),
+            device(12, Some(3), 1),
+            device(13, None, 1),
+            device(14, Some(41), 1),
+            device(15, Some(5), 0),
+            device(16, Some(3), 0),
+        ];
+        let ip = |last| TallyPick::Ip(Ipv4Addr::new(192, 168, 10, last));
+        let number = |result: Result<(Slot, u32), PickError>| {
+            result.map(|(slot, same)| (slot.number(), same))
+        };
+        // 앱이 고른 탈리(IP)의 지금 아는 번호. 같은 번호인 접속 탈리 대수도 함께 준다(끊긴 탈리는 세지 않는다).
+        assert_eq!(number(pick_slot_from(&devices, ip(11))), Ok((3, 2)));
+        // 번호를 아직 모르는 탈리, 범위 밖 번호(41), 접속해 있지 않은 탈리는 거부한다.
+        assert_eq!(
+            number(pick_slot_from(&devices, ip(13))),
+            Err(PickError::NumberUnknown)
+        );
+        assert_eq!(
+            number(pick_slot_from(&devices, ip(14))),
+            Err(PickError::NumberOutOfRange)
+        );
+        assert_eq!(
+            number(pick_slot_from(&devices, ip(15))),
+            Err(PickError::NotConnected)
+        );
+        assert_eq!(
+            number(pick_slot_from(&devices, ip(99))),
+            Err(PickError::NotConnected)
+        );
+        // 번호를 직접 받는 경우.
+        assert_eq!(
+            number(pick_slot_from(&devices, TallyPick::Number(3))),
+            Ok((3, 2))
+        );
+        assert_eq!(
+            number(pick_slot_from(&devices, TallyPick::Number(40))),
+            Ok((40, 0))
+        );
+        for out_of_range in [0u8, 41, 42, 255] {
+            assert_eq!(
+                number(pick_slot_from(&devices, TallyPick::Number(out_of_range))),
+                Err(PickError::NumberOutOfRange),
+                "{out_of_range}"
+            );
+        }
+    }
+
+    /// 탈리 서버가 포트를 열지 못하게 해 둔 엔진(탈리 목록을 시험이 직접 채워도 서버가 덮어쓰지 않는다).
+    /// 포트를 쥔 소켓을 함께 돌려준다.
+    fn engine_with_idle_tally_server() -> (Engine, std::net::UdpSocket) {
+        let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut options = options();
+        options.tally_port = held.local_addr().unwrap().port();
+        options.timings.bind_retry = Duration::from_secs(600);
+        let engine = Engine::start(options).unwrap();
+        let started = Instant::now();
+        while !matches!(
+            engine.snapshot().server.socket,
+            crate::model::ServerState::BindFailed { .. }
+        ) {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "바인드 실패 상태가 돼야 한다"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (engine, held)
+    }
+
+    #[test]
+    fn r1_02_after_the_number_change_notice_the_old_number_cannot_be_picked() {
+        // 번호 변경 알림이 돌아온 때부터, 그 탈리(IP)로 시작하는 시험은 옛 번호를 쓰지 못한다. 출처가 없는 PC에서
+        // 알림 직후 색 진단을 시작해 옛 번호의 다른 탈리에 빨강이 나가는 일이 없다.
+        let (engine, _held) = engine_with_idle_tally_server();
+        let inner = engine.handle.inner.clone();
+        let a = Ipv4Addr::new(192, 168, 10, 11);
+        let b = Ipv4Addr::new(192, 168, 10, 12);
+        lock(&inner.server.inner).devices = vec![device(11, Some(3), 1), device(12, Some(3), 1)];
+        let mut events = engine.subscribe();
+
+        // A를 깜빡이다가 A의 번호를 바꿨다고 알린다.
+        let started = engine.identify_start(TallyPick::Ip(a)).unwrap();
+        assert_eq!((started.tally_no, started.same_number), (3, 2));
+        assert_eq!(engine.snapshot().identify.active.unwrap().same_number, 2);
+        assert!(
+            engine.tally_number_changed(a, Some(7)),
+            "목록에 있는 탈리의 알림은 받는다"
+        );
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.identify.active, None, "그 번호의 깜빡임은 끝난다");
+        assert_eq!(
+            snapshot.identify.last.unwrap().reason,
+            crate::model::IdentifyEndReason::NumberChanged
+        );
+        let row = snapshot.server.devices.iter().find(|d| d.ip == a).unwrap();
+        assert_eq!(row.tally_no, None, "돌아온 때 이미 모름");
+        // 이벤트를 본 쪽이 읽는 목록도 이미 새 상태다(위 스냅샷). 이벤트는 났다.
+        let mut forgotten = false;
+        while let Ok(event) = events.try_recv() {
+            forgotten |= event == Event::TallyNumberForgotten { ip: a };
+        }
+        assert!(forgotten);
+
+        // 알림 직후 A로 시작하는 시험은 옛 번호(3)를 쓰지 못한다.
+        assert_eq!(
+            engine.diag_start(TallyPick::Ip(a), None, None),
+            Err(EngineError::Diag(DiagRefusal::NumberUnknown))
+        );
+        assert_eq!(
+            engine.identify_start(TallyPick::Ip(a)),
+            Err(EngineError::Identify(IdentifyRefusal::NumberUnknown))
+        );
+        assert_eq!(engine.snapshot().diag.running, None);
+        assert!(inner.mixer.sent_frame().iter().all(|flags| *flags == 0));
+
+        // 번호가 그대로인 B는 영향을 받지 않는다: A의 알림 뒤에 B로 시작한 깜빡임은 계속된다(R1-05).
+        let started = engine.identify_start(TallyPick::Ip(b)).unwrap();
+        assert_eq!((started.tally_no, started.same_number), (3, 1));
+        assert!(engine.tally_number_changed(a, None));
+        assert_eq!(
+            engine
+                .snapshot()
+                .identify
+                .active
+                .map(|active| active.tally_no),
+            Some(3),
+            "이미 번호를 버린 A의 알림이 B의 깜빡임을 끝내지 않는다"
+        );
+        // R2-01: 목록에 없는 주소의 알림은 받지 않았다고 돌려준다(알려 준 새 번호를 조용히 버리고 성공하지 않는다).
+        let unknown = Ipv4Addr::new(192, 168, 10, 99);
+        assert!(!engine.tally_number_changed(unknown, Some(1)));
+        assert_eq!(
+            engine.execute(Command::TallyNumberChanged {
+                ip: unknown,
+                new_number: Some(1)
+            }),
+            Err(EngineError::UnknownTally(unknown))
+        );
+        assert_eq!(
+            engine.execute_detailed(Command::TallyNumberChanged {
+                ip: b,
+                new_number: None
+            }),
+            Ok(CommandOutcome::Done),
+            "목록에 있는 탈리는 받는다"
+        );
+        assert_eq!(
+            engine.snapshot().identify.active,
+            None,
+            "B의 번호를 버렸으니 3번 깜빡임도 끝난다"
+        );
+        lock(&inner.server.inner).devices = vec![device(11, Some(3), 1), device(12, Some(3), 1)];
+
+        // R1-10: 결과를 돌려주는 명령 진입점은 시작한 순간의 결과를 그대로 싣는다.
+        assert_eq!(
+            engine.execute_detailed(Command::IdentifyStart {
+                target: TallyPick::Ip(b)
+            }),
+            Ok(CommandOutcome::IdentifyStarted(IdentifyStarted {
+                tally_no: 3,
+                same_number: 2
+            }))
+        );
+        assert_eq!(
+            engine.execute_detailed(Command::IdentifyStop),
+            Ok(CommandOutcome::Stopped { was_running: true })
+        );
+        assert_eq!(
+            engine.execute_detailed(Command::IdentifyStop),
+            Ok(CommandOutcome::Stopped { was_running: false })
+        );
+        assert_eq!(
+            engine.execute_detailed(Command::DiagStart {
+                target: TallyPick::Ip(b),
+                interval_ms: Some(50),
+                count: None
+            }),
+            Ok(CommandOutcome::DiagStarted(DiagStarted {
+                tally_no: 3,
+                same_number: 2,
+                interval_ms: 200,
+                count: 300
+            }))
+        );
+        assert_eq!(
+            engine.execute_detailed(Command::DiagStop),
+            Ok(CommandOutcome::Stopped { was_running: true })
+        );
+        lock(&inner.server.inner).devices = vec![device(11, None, 1), device(12, Some(3), 1)];
+
+        // 색 진단의 스냅샷에도 같은 번호 대수가 실린다.
+        engine
+            .diag_start(TallyPick::Ip(b), Some(200), None)
+            .unwrap();
+        assert_eq!(engine.snapshot().diag.running.unwrap().same_number, 1);
+        engine.shutdown();
+    }
+
+    #[test]
+    fn every_way_of_choosing_a_source_ends_the_colour_diag_first() {
+        let engine = Engine::start(options()).unwrap();
+        let inner = engine.handle.inner.clone();
+        let running = || engine.snapshot().diag.running.is_some();
+        let last = || engine.snapshot().diag.last.map(|ended| ended.reason);
+        let start = || engine.diag_start(TallyPick::Number(4), Some(200), None);
+        use crate::model::DiagEndReason;
+
+        // 수동 ATEM 연결.
+        start().unwrap();
+        assert!(running());
+        engine.connect("192.0.2.10").unwrap();
+        assert!(!running(), "명령이 돌아왔을 때 이미 끝나 있다");
+        assert_eq!(last(), Some(DiagEndReason::SourceConnected));
+        assert!(inner.mixer.sent_frame().iter().all(|flags| *flags == 0));
+        assert_eq!(
+            start(),
+            Err(EngineError::Diag(DiagRefusal::SourceConnected)),
+            "ATEM 접속 대상이 있으면(접속 시도 중이어도) 시작하지 않는다"
+        );
+        engine.disconnect();
+
+        // 검색 후보 하나로 자동 연결.
+        start().unwrap();
+        inner.auto_suppressed.store(false, Ordering::Relaxed);
+        add_candidate(&inner, Ipv4Addr::new(192, 0, 2, 11));
+        inner.auto_connect_tick();
+        assert!(inner.target_tx.borrow().target.is_some());
+        assert!(!running());
+        assert_eq!(last(), Some(DiagEndReason::SourceConnected));
+        engine.disconnect();
+        lock(&inner.discovery.inner).candidates.clear();
+
+        // 다른 TallyBridge에서 받기.
+        start().unwrap();
+        engine.connect_link("198.51.100.77").unwrap();
+        assert!(!running());
+        assert_eq!(last(), Some(DiagEndReason::SourceConnected));
+        assert!(inner.mixer.sent_frame().iter().all(|flags| *flags == 0));
+        assert_eq!(
+            start(),
+            Err(EngineError::Diag(DiagRefusal::SourceConnected))
+        );
+        engine.disconnect();
+
+        // 확인창을 거치는 명령(apply)도 같은 길이다.
+        start().unwrap();
+        engine
+            .apply(crate::model::Control::ConnectAtem {
+                address: "192.0.2.12".into(),
+                from: crate::model::SourceRef::None,
+            })
+            .unwrap();
+        assert!(!running());
+        engine.disconnect();
+
+        // 출처가 없으면 다시 할 수 있다.
+        start().unwrap();
+        assert!(running());
+        engine.shutdown();
     }
 
     #[test]

@@ -142,6 +142,15 @@ pub struct DesiredNetwork {
 }
 
 impl TallySettings {
+    /// 이 설정에 든 비밀번호를 그대로 쓰는 인증 정보. 비밀번호가 없으면(설정 페이지에서 읽지 못했으면)
+    /// [`WifiAuth::Missing`]이다. 열린 네트워크로 보지 않는다.
+    pub(crate) fn read_auth(&self) -> WifiAuth {
+        match &self.wifi_password {
+            Some(password) => WifiAuth::Password(password.clone()),
+            None => WifiAuth::Missing,
+        }
+    }
+
     /// 현재 설정에 네트워크 설정만 바꿔 넣은 새 설정을 만든다.
     ///
     /// 이름·번호·LED 설정은 현재값을 그대로 둔다(명세 T3: 읽은 값을 되돌려 보낸다).

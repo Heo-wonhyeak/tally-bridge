@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tallybridge_engine::{
-    AtemState, BindErrorKind, Command, Engine, EngineError, EngineHandle, EngineOptions, Event,
-    Mode, ServerState, TargetOrigin, DEFAULT_MODE,
+    AtemState, BindErrorKind, Command, DiagColor, DiagEndReason, DiagRefusal, Engine, EngineError,
+    EngineHandle, EngineOptions, Event, IdentifyEndReason, IdentifyRefusal, IdentifyStatus,
+    IdentifySweepState, Mode, ServerState, TallyPick, TargetOrigin, DEFAULT_MODE,
 };
 
 fn options() -> EngineOptions {
@@ -401,4 +402,412 @@ fn r11_01_a_bind_change_is_shown_as_pending_until_the_server_applies_it() {
         !s.bind_pending && s.bind_ip == Ipv4Addr::LOCALHOST && s.socket == ServerState::Listening
     }));
     engine.shutdown();
+}
+
+// ── 불 켜 보기 · 색 진단 · 번호 다시 읽기(S1-2) ─────────────────────────────
+
+fn drain(events: &mut tokio::sync::broadcast::Receiver<Event>) -> Vec<Event> {
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        seen.push(event);
+    }
+    seen
+}
+
+#[test]
+fn identify_targets_a_tally_number_and_refuses_what_it_cannot_blink() {
+    let engine = Engine::start(options()).unwrap();
+    // 범위 밖 번호(41 포함)는 거부한다.
+    for tally_no in [0u8, 41, 200] {
+        assert_eq!(
+            engine.identify_start(TallyPick::Number(tally_no)),
+            Err(EngineError::Identify(IdentifyRefusal::NumberOutOfRange)),
+            "{tally_no}"
+        );
+    }
+    // 접속해 있지 않은 탈리는 거부한다.
+    let error = engine
+        .identify_start(TallyPick::Ip(Ipv4Addr::new(127, 77, 1, 1)))
+        .unwrap_err();
+    assert_eq!(error, EngineError::Identify(IdentifyRefusal::NotConnected));
+    assert!(error.to_string().contains("접속"), "{error}");
+    // 차례로 모두: 번호를 아는 접속 탈리가 없으면 할 것이 없고, 범위 밖 번호가 섞여 있으면 시작하지 않는다.
+    assert_eq!(
+        engine.identify_all_start(None).unwrap_err(),
+        EngineError::Identify(IdentifyRefusal::NoTallies)
+    );
+    assert_eq!(
+        engine.identify_all_start(Some(&[1, 41])).unwrap_err(),
+        EngineError::Identify(IdentifyRefusal::NumberOutOfRange)
+    );
+    assert_eq!(engine.snapshot().identify, IdentifyStatus::default());
+    assert!(!engine.identify_stop());
+    engine.shutdown();
+}
+
+#[test]
+fn identify_is_shown_in_the_snapshot_but_never_in_the_real_tally_values() {
+    let engine = Engine::start(options()).unwrap();
+    let mut events = engine.subscribe();
+    let started = engine.identify_start(TallyPick::Number(7)).unwrap();
+    assert_eq!(started.tally_no, 7);
+    assert_eq!(started.same_number, 0, "접속한 탈리가 없다");
+
+    let begun = Instant::now();
+    let mut saw_lit = false;
+    let mut saw_dark = false;
+    // 깜빡이는 내내 스냅샷의 탈리 40칸과 `tally()`는 실제 값(모두 꺼짐)이다.
+    while begun.elapsed() < Duration::from_millis(1500) {
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.tally, vec![0u8; 40]);
+        assert_eq!(engine.tally(), vec![0u8; 40]);
+        if let Some(active) = snapshot.identify.active {
+            assert_eq!(active.tally_no, 7);
+            assert_eq!(active.blinks, 5);
+            assert!((1..=5).contains(&active.blink));
+            saw_lit |= active.lit;
+            saw_dark |= !active.lit;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_lit && saw_dark, "켬과 끔이 번갈아 보여야 한다");
+
+    // 0.4초 켬/0.4초 끔 × 5번(4초) 뒤 스스로 끝난다.
+    assert!(wait_for(Duration::from_secs(4), || {
+        engine.snapshot().identify.active.is_none()
+    }));
+    let took = begun.elapsed();
+    assert!(
+        took >= Duration::from_millis(3900) && took < Duration::from_millis(5500),
+        "{took:?}"
+    );
+    let last = engine.snapshot().identify.last.unwrap();
+    assert_eq!(
+        (last.tally_no, last.reason),
+        (7, IdentifyEndReason::Completed)
+    );
+    let seen = drain(&mut events);
+    assert!(seen.contains(&Event::TallyTestChanged));
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, Event::TallyChanged { .. })),
+        "시험 신호는 탈리 변경 이벤트를 내지 않는다"
+    );
+
+    // 한 번에 하나: 새로 시작하면 앞의 것은 그만둔다. 멈출 수 있다.
+    engine.identify_start(TallyPick::Number(1)).unwrap();
+    engine.identify_start(TallyPick::Number(2)).unwrap();
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.identify.active.unwrap().tally_no, 2);
+    assert_eq!(
+        snapshot.identify.last.unwrap().reason,
+        IdentifyEndReason::Replaced
+    );
+    assert!(engine.identify_stop());
+    assert_eq!(engine.snapshot().identify.active, None);
+    assert_eq!(
+        engine.snapshot().identify.last.unwrap().reason,
+        IdentifyEndReason::Stopped
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn identify_all_reports_progress_and_can_be_stopped() {
+    let engine = Engine::start(options()).unwrap();
+    let status = engine.identify_all_start(Some(&[9, 3, 3, 5])).unwrap();
+    let sweep = status.sweep.unwrap();
+    assert!(sweep.running);
+    assert_eq!((sweep.done, sweep.total), (0, 3));
+    assert_eq!(
+        sweep
+            .items
+            .iter()
+            .map(|item| item.tally_no)
+            .collect::<Vec<_>>(),
+        vec![3, 5, 9],
+        "번호 순서"
+    );
+    assert_eq!(sweep.items[0].state, IdentifySweepState::Running);
+    assert_eq!(sweep.items[1].state, IdentifySweepState::Waiting);
+    assert_eq!(status.active.unwrap().tally_no, 3);
+
+    // 3번이 끝나면 5번으로 넘어간다.
+    assert!(wait_for(Duration::from_secs(6), || {
+        engine
+            .snapshot()
+            .identify
+            .active
+            .is_some_and(|active| active.tally_no == 5)
+    }));
+    let sweep = engine.snapshot().identify.sweep.unwrap();
+    assert_eq!(sweep.done, 1);
+    assert_eq!(sweep.items[0].reason, Some(IdentifyEndReason::Completed));
+
+    assert!(engine.identify_stop());
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.identify.active, None);
+    let sweep = snapshot.identify.sweep.unwrap();
+    assert!(!sweep.running);
+    assert_eq!(sweep.items[1].reason, Some(IdentifyEndReason::Stopped));
+    assert_eq!(sweep.items[2].state, IdentifySweepState::Waiting);
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(
+        engine.snapshot().identify.active,
+        None,
+        "멈춘 뒤 남은 번호로 넘어가지 않는다"
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn colour_diag_needs_no_source_and_reports_progress() {
+    let engine = Engine::start(options()).unwrap();
+    // 간격·횟수는 허용 범위로 맞춘다.
+    let started = engine
+        .diag_start(TallyPick::Number(2), Some(50), Some(0))
+        .unwrap();
+    assert_eq!(
+        (started.tally_no, started.interval_ms, started.count),
+        (2, 200, 1)
+    );
+    assert!(wait_for(Duration::from_secs(2), || {
+        engine.snapshot().diag.running.is_none()
+    }));
+    let last = engine.snapshot().diag.last.unwrap();
+    assert_eq!(
+        (last.reason, last.sent, last.count),
+        (DiagEndReason::Completed, 1, 1)
+    );
+    let started = engine
+        .diag_start(TallyPick::Number(2), Some(99_999), Some(99_999))
+        .unwrap();
+    assert_eq!((started.interval_ms, started.count), (10_000, 10_000));
+    assert!(engine.diag_stop());
+    let started = engine.diag_start(TallyPick::Number(2), None, None).unwrap();
+    assert_eq!((started.interval_ms, started.count), (1000, 300));
+    assert!(engine.diag_stop());
+    assert!(!engine.diag_stop());
+
+    // 초록 → 빨강 → 꺼짐 순서로 단계가 올라간다. 그동안에도 스냅샷의 탈리 40칸은 실제 값(모두 꺼짐)이다.
+    let mut events = engine.subscribe();
+    engine
+        .diag_start(TallyPick::Number(2), Some(200), Some(300))
+        .unwrap();
+    let mut colours = Vec::new();
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_millis(1300) {
+        let snapshot = engine.snapshot();
+        assert_eq!(snapshot.tally, vec![0u8; 40]);
+        let running = snapshot.diag.running.unwrap();
+        assert_eq!(running.remaining, 300 - running.step);
+        if colours.last() != Some(&(running.step, running.color)) {
+            colours.push((running.step, running.color));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(colours.len() >= 5, "{colours:?}");
+    for (step, colour) in &colours {
+        let expected = [DiagColor::Green, DiagColor::Red, DiagColor::Off][(*step as usize - 1) % 3];
+        assert_eq!(*colour, expected, "{colours:?}");
+    }
+    assert!(
+        colours.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1),
+        "단계를 건너뛰지 않는다: {colours:?}"
+    );
+    // 진단 중에는 불 켜 보기를 받지 않고, 진단을 겹쳐 시작하지 않는다.
+    assert_eq!(
+        engine.identify_start(TallyPick::Number(5)),
+        Err(EngineError::Identify(IdentifyRefusal::DiagRunning))
+    );
+    assert_eq!(
+        engine.diag_start(TallyPick::Number(5), None, None),
+        Err(EngineError::Diag(DiagRefusal::AlreadyRunning))
+    );
+
+    // ATEM 접속 대상을 정하는 명령이 돌아오면 진단은 이미 끝나 있다.
+    engine.connect("127.0.0.1:9").unwrap();
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.diag.running, None);
+    assert_eq!(
+        snapshot.diag.last.unwrap().reason,
+        DiagEndReason::SourceConnected
+    );
+    let error = engine
+        .diag_start(TallyPick::Number(2), None, None)
+        .unwrap_err();
+    assert_eq!(error, EngineError::Diag(DiagRefusal::SourceConnected));
+    assert!(error.to_string().contains("연결"), "{error}");
+    engine.disconnect();
+
+    // 다른 TallyBridge에서 받기 시작해도 끝난다.
+    engine.diag_start(TallyPick::Number(2), None, None).unwrap();
+    engine.connect_link("127.0.0.1:9").unwrap();
+    assert_eq!(engine.snapshot().diag.running, None);
+    assert_eq!(
+        engine.diag_start(TallyPick::Number(2), None, None),
+        Err(EngineError::Diag(DiagRefusal::SourceConnected))
+    );
+    engine.disconnect();
+    engine.diag_start(TallyPick::Number(2), None, None).unwrap();
+    assert!(engine.diag_stop());
+
+    let seen = drain(&mut events);
+    assert!(seen.contains(&Event::TallyTestChanged));
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, Event::TallyChanged { .. })),
+        "진단 색은 탈리 변경 이벤트를 내지 않는다"
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn test_commands_have_stable_json_shapes() {
+    let engine = Engine::start(options()).unwrap();
+    let run = |json: &str| engine.execute(serde_json::from_str::<Command>(json).unwrap());
+    run(r#"{"cmd":"identify_start","target":{"number":3}}"#).unwrap();
+    assert_eq!(engine.snapshot().identify.active.unwrap().tally_no, 3);
+    run(r#"{"cmd":"identify_stop"}"#).unwrap();
+    assert_eq!(
+        run(r#"{"cmd":"identify_start","target":{"ip":"127.77.1.2"}}"#),
+        Err(EngineError::Identify(IdentifyRefusal::NotConnected))
+    );
+    run(r#"{"cmd":"identify_all_start","numbers":[2,1]}"#).unwrap();
+    assert_eq!(engine.snapshot().identify.sweep.unwrap().total, 2);
+    run(r#"{"cmd":"identify_stop"}"#).unwrap();
+    assert_eq!(
+        run(r#"{"cmd":"identify_all_start"}"#),
+        Err(EngineError::Identify(IdentifyRefusal::NoTallies))
+    );
+    run(r#"{"cmd":"diag_start","target":{"number":4},"interval_ms":500,"count":10}"#).unwrap();
+    let running = engine.snapshot().diag.running.unwrap();
+    assert_eq!(
+        (running.tally_no, running.interval_ms, running.count),
+        (4, 500, 10)
+    );
+    run(r#"{"cmd":"diag_stop"}"#).unwrap();
+    assert_eq!(
+        run(r#"{"cmd":"diag_start","target":{"ip":"127.77.1.2"}}"#),
+        Err(EngineError::Diag(DiagRefusal::NotConnected))
+    );
+    // 접속해 있지 않은 주소의 번호 변경 알림은 조용히 지나간다.
+    // 탈리 목록에 없는 주소의 번호 변경 알림은 받지 않았다고 돌려준다(새 번호를 조용히 버리고 성공하지 않는다).
+    let unknown = Ipv4Addr::new(127, 77, 1, 2);
+    for json in [
+        r#"{"cmd":"tally_number_changed","ip":"127.77.1.2"}"#,
+        r#"{"cmd":"tally_number_changed","ip":"127.77.1.2","new_number":5}"#,
+    ] {
+        let error = run(json).unwrap_err();
+        assert_eq!(error, EngineError::UnknownTally(unknown));
+        assert!(error.to_string().contains("127.77.1.2"), "{error}");
+    }
+    assert!(!engine.tally_number_changed(unknown, Some(5)));
+
+    // 결과를 돌려주는 진입점: 시작한 순간의 결과가 JSON으로 그대로 나간다.
+    let detailed = |json: &str| {
+        engine
+            .execute_detailed(serde_json::from_str::<Command>(json).unwrap())
+            .map(|outcome| serde_json::to_value(outcome).unwrap())
+    };
+    assert_eq!(
+        detailed(r#"{"cmd":"identify_start","target":{"number":8}}"#).unwrap(),
+        serde_json::json!({"result": "identify_started", "tally_no": 8, "same_number": 0})
+    );
+    assert_eq!(
+        detailed(r#"{"cmd":"identify_stop"}"#).unwrap(),
+        serde_json::json!({"result": "stopped", "was_running": true})
+    );
+    assert_eq!(
+        detailed(r#"{"cmd":"diag_start","target":{"number":4},"interval_ms":50}"#).unwrap(),
+        serde_json::json!({
+            "result": "diag_started",
+            "tally_no": 4,
+            "same_number": 0,
+            "interval_ms": 200,
+            "count": 300
+        })
+    );
+    assert_eq!(
+        detailed(r#"{"cmd":"diag_stop"}"#).unwrap(),
+        serde_json::json!({"result": "stopped", "was_running": true})
+    );
+    let sweep = detailed(r#"{"cmd":"identify_all_start","numbers":[2,1]}"#).unwrap();
+    assert_eq!(sweep["result"], "identify_all_started");
+    assert_eq!(sweep["active"]["tally_no"], 1);
+    assert_eq!(sweep["sweep"]["total"], 2);
+    assert_eq!(
+        detailed(r#"{"cmd":"identify_stop"}"#).unwrap(),
+        serde_json::json!({"result": "stopped", "was_running": true})
+    );
+    assert_eq!(
+        detailed(r#"{"cmd":"set_mode","mode":"tlin"}"#).unwrap(),
+        serde_json::json!({"result": "done"})
+    );
+    assert_eq!(
+        detailed(r#"{"cmd":"identify_start","target":{"number":41}}"#),
+        Err(EngineError::Identify(IdentifyRefusal::NumberOutOfRange))
+    );
+
+    // 스냅샷 JSON 모양.
+    engine.identify_start(TallyPick::Number(6)).unwrap();
+    let json = serde_json::to_value(engine.snapshot()).unwrap();
+    assert_eq!(json["identify"]["active"]["tally_no"], 6);
+    assert_eq!(json["identify"]["active"]["blinks"], 5);
+    // 같은 번호인 접속 탈리 대수는 스냅샷에서 읽는다(JSON 명령은 시작 결과를 돌려주지 않는다).
+    assert_eq!(json["identify"]["active"]["same_number"], 0);
+    assert_eq!(json["identify"]["sweep"]["items"][0]["same_number"], 0);
+    assert!(json["identify"]["sweep"]["items"].is_array());
+    assert!(json["diag"]["running"].is_null());
+    assert_eq!(json["diag"]["last"]["reason"], "stopped");
+    assert_eq!(
+        serde_json::to_value(Event::TallyTestChanged).unwrap()["type"],
+        "tally_test_changed"
+    );
+    engine.shutdown();
+}
+
+#[test]
+fn shutdown_and_drop_end_tests_and_refuse_new_ones() {
+    // 정상 종료.
+    let engine = Engine::start(options()).unwrap();
+    let handle = engine.handle();
+    engine
+        .diag_start(TallyPick::Number(1), Some(200), None)
+        .unwrap();
+    engine.shutdown();
+    let snapshot = handle.snapshot();
+    assert_eq!(snapshot.diag.running, None);
+    assert_eq!(snapshot.diag.last.unwrap().reason, DiagEndReason::Shutdown);
+    assert_eq!(
+        handle.diag_start(TallyPick::Number(1), None, None),
+        Err(EngineError::ShuttingDown)
+    );
+    assert_eq!(
+        handle.identify_start(TallyPick::Number(1)),
+        Err(EngineError::ShuttingDown)
+    );
+    assert_eq!(
+        handle.identify_all_start(Some(&[1])).unwrap_err(),
+        EngineError::ShuttingDown
+    );
+
+    // 그냥 버려도(Drop) 같다.
+    let engine = Engine::start(options()).unwrap();
+    let handle = engine.handle();
+    engine.identify_start(TallyPick::Number(4)).unwrap();
+    drop(engine);
+    let snapshot = handle.snapshot();
+    assert_eq!(snapshot.identify.active, None);
+    assert_eq!(
+        snapshot.identify.last.unwrap().reason,
+        IdentifyEndReason::Shutdown
+    );
+    assert_eq!(
+        handle.identify_start(TallyPick::Number(4)),
+        Err(EngineError::ShuttingDown)
+    );
+    assert_eq!(handle.snapshot().identify.active, None);
 }

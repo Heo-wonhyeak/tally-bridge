@@ -53,6 +53,36 @@ pub const SIGNAL_POLL_GAP: Duration = Duration::from_millis(500);
 /// 탈리 주소 감시(다른 기기가 탈리 주소를 쓰는지) 주기의 기본값.
 pub const DEFAULT_ADDRESS_WATCH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// '불 켜 보기': 초록(프리뷰)을 켜 두는 시간.
+pub const IDENTIFY_ON: Duration = Duration::from_millis(400);
+/// '불 켜 보기': 꺼 두는 시간.
+pub const IDENTIFY_OFF: Duration = Duration::from_millis(400);
+/// '불 켜 보기': 깜빡이는 횟수. (켬 + 끔) × 이 횟수가 지나면 스스로 끝난다(약 4초).
+pub const IDENTIFY_BLINKS: u32 = 5;
+
+/// '색 진단': 색 하나를 게시하고 다음 색을 게시하기까지의 간격 기본값(ms).
+pub const DIAG_DEFAULT_INTERVAL_MS: u32 = 1000;
+/// '색 진단' 간격의 하한(ms).
+pub const DIAG_MIN_INTERVAL_MS: u32 = 200;
+/// '색 진단' 간격의 상한(ms).
+pub const DIAG_MAX_INTERVAL_MS: u32 = 10_000;
+/// '색 진단'에서 색을 게시하는 횟수의 기본값.
+pub const DIAG_DEFAULT_COUNT: u32 = 300;
+/// '색 진단' 횟수의 상한.
+pub const DIAG_MAX_COUNT: u32 = 10_000;
+
+/// '색 진단' 간격을 허용 범위로 맞춘다(`None`은 기본값).
+pub fn clamp_diag_interval_ms(interval_ms: Option<u32>) -> u32 {
+    interval_ms
+        .unwrap_or(DIAG_DEFAULT_INTERVAL_MS)
+        .clamp(DIAG_MIN_INTERVAL_MS, DIAG_MAX_INTERVAL_MS)
+}
+
+/// '색 진단' 횟수를 허용 범위로 맞춘다(`None`은 기본값).
+pub fn clamp_diag_count(count: Option<u32>) -> u32 {
+    count.unwrap_or(DIAG_DEFAULT_COUNT).clamp(1, DIAG_MAX_COUNT)
+}
+
 /// 신호 세기 읽기 주기를 허용 범위로 맞춘다(0은 그대로 "끔").
 pub fn clamp_signal_poll_secs(seconds: u32) -> u32 {
     if seconds == 0 {

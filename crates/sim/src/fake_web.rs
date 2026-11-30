@@ -3,7 +3,10 @@
 //! 탈리 장소 이동 화면을 실기 없이 확인하려고 만든 시뮬레이터용 서버다. 명세
 //! (`tally-config-api.md` §2~§3)의 **서술**만 보고 새로 썼고 펌웨어 코드를 옮기지 않았다.
 //!
-//! - `GET /` → 상태표(신호 세기 포함)와 설정 폼. 속성이 공백 없이 붙은 압축 형태다.
+//! - `GET /` → 상태표(신호 세기 포함)와 설정 폼. 속성이 공백 없이 붙은 압축 형태다. 태그 모양은
+//!   원본 v3.3.3 소스를 따라 재현한 페이지에 맞췄다(2026-11-30): 표 하나 안에 상태 줄과 폼이 함께
+//!   있고, SSID 칸은 `<input type ="text"…`(이름과 `=` 사이 빈칸), 고정 IP 체크박스는
+//!   `…onchange="…"checked/>`, ATEM 주소 줄은 `</td>` 없이 끝난다. 스크립트·꾸밈 글자는 새로 적었다.
 //! - `POST /save` → 받은 필드만 반영하고 "Settings saved successfully." 200으로 답한다.
 //!   `ssid`만 오고 `pwd`가 없으면 열린 네트워크로 저장한다(펌웨어 함정 흉내).
 //!
@@ -91,7 +94,7 @@ impl WebDevice {
                 .enumerate()
                 .map(|(i, value)| {
                     format!(
-                        "<input {class}type=\"text\"size=\"3\"maxlength=\"3\"name=\"{prefix}{}\"pattern=\"\\d{{0,3}}\"value=\"{value}\"required/>",
+                        "<input class=\"{class}\"type=\"text\"size=\"3\"maxlength=\"3\"name=\"{prefix}{}\"pattern=\"\\d{{0,3}}\"value=\"{value}\"required/>",
                         i + 1
                     )
                 })
@@ -113,40 +116,53 @@ impl WebDevice {
                 .collect::<String>()
         };
         let modes = ["Normal", "Preview stay on", "Program only", "On Air"];
-        let (checked, hidden) = if self.static_ip {
-            ("checked ", "disabled")
-        } else {
-            ("", "")
-        };
+        let checked = if self.static_ip { "checked" } else { "" };
         format!(
-            "<!DOCTYPE html><html><head><meta charset=\"ASCII\"><title>Tally Light setup</title></head><body>\
-<table class=\"s\"><tr><td colspan=\"2\"><h1>&nbsp;Tally Light setup</h1></td></tr>\
-<tr><td>Connection Status:</td><td>Connected to network</td></tr>\
-<tr><td>Network name (SSID):</td><td>{ssid}</td></tr>\
-<tr><td>Signal strength:</td><td>{signal} dBm</td></tr>\
-<tr><td>Static IP:</td><td>{static_text}</td></tr>\
-<tr><td>Tally Light IP:</td><td>{ip}</td></tr>\
-<tr><td>Subnet mask: </td><td>{mask}</td></tr>\
-<tr><td>Gateway: </td><td>{gate}</td></tr>\
-<tr><td>ATEM switcher status:</td><td>{atem_status}</td></tr>\
-<tr><td>ATEM switcher IP:</td><td>{atem}</td></tr></table>\
-<form action=\"/save\"method=\"post\"><table>\
+            "<!DOCTYPE html><html><head><meta charset=\"ASCII\"><meta name=\"viewport\"content=\"width=device-width,initial-scale=1.0\"><title>Tally Light setup</title></head>\
+<script>function toggleStaticIPFields(){{var on=document.getElementById(\"staticIP\").checked;var a=document.querySelectorAll('.tIP');for(var i=0;i<a.length;i++){{a[i].disabled=!on}}document.getElementById(\"staticIPHidden\").disabled=on}}function load(){{toggleStaticIPFields()}}</script>\
+<style>a{{color:#07E}}</style><body style=\"font-family:sans-serif;white-space:nowrap;\"onload=\"load()\">\
+<table cellpadding=\"2\"style=\"width:100%\">\
+<tr bgcolor=\"#777777\"style=\"color:#fff;font-size:.8em;\"><td colspan=\"3\"><h1>&nbsp;Tally Light setup</h1><h2>&nbsp;Status:</h2></td></tr>\
+<tr><td><br></td><td></td><td style=\"width:100%;\"></td></tr>\
+<tr><td>Connection Status:</td><td colspan=\"2\">Connected to network</td></tr>\
+<tr><td>Network name (SSID):</td><td colspan=\"2\">{ssid}</td></tr>\
+<tr><td><br></td></tr>\
+<tr><td>Signal strength:</td><td colspan=\"2\">{signal} dBm</td></tr>\
+<tr><td>Static IP:</td><td colspan=\"2\">{static_text}</td></tr>\
+<tr><td>Tally Light IP:</td><td colspan=\"2\">{ip}</td></tr>\
+<tr><td>Subnet mask: </td><td colspan=\"2\">{mask}</td></tr>\
+<tr><td>Gateway: </td><td colspan=\"2\">{gate}</td></tr>\
+<tr><td><br></td></tr>\
+<tr><td>ATEM switcher status:</td><td colspan=\"2\">{atem_status}</td></tr>\
+<tr><td>ATEM switcher IP:</td><td colspan=\"2\">{atem}</td></tr>\
+<tr><td><br></td></tr>\
+<tr bgcolor=\"#777777\"style=\"color:#fff;font-size:.8em;\"><td colspan=\"3\"><h2>&nbsp;Settings:</h2></td></tr>\
+<tr><td><br></td></tr>\
+<form action=\"/save\"method=\"post\">\
 <tr><td>Tally Light name: </td><td><input type=\"text\"size=\"30\"maxlength=\"30\"name=\"tName\"value=\"{name}\"required/></td></tr>\
+<tr><td><br></td></tr>\
 <tr><td>Tally Light number: </td><td><input type=\"number\"size=\"5\"min=\"1\"max=\"41\"name=\"tNo\"value=\"{number}\"required/></td></tr>\
 <tr><td>Tally Light mode (LED 1):&nbsp;</td><td><select name=\"tModeLED1\">{mode1}</select></td></tr>\
 <tr><td>Tally Light mode (LED 2):</td><td><select name=\"tModeLED2\">{mode2}</select></td></tr>\
-<tr><td>Led brightness: </td><td><input type=\"number\"size=\"5\"min=\"0\"max=\"255\"name=\"ledBright\"value=\"{led}\"required/></td></tr>\
+<tr><td> Led brightness: </td><td><input type=\"number\"size=\"5\"min=\"0\"max=\"255\"name=\"ledBright\"value=\"{led}\"required/></td></tr>\
+<tr><td><br></td></tr>\
 <tr><td>Amount of Neopixels:</td><td><input type=\"number\"size=\"5\"min=\"0\"max=\"1000\"name=\"neoPxAmount\"value=\"{neo_amount}\"required/></td></tr>\
 <tr><td>Neopixel status LED: </td><td><select name=\"neoPxStatus\">{neo_status}</select></td></tr>\
-<tr><td>Neopixel brightness: </td><td><input type=\"number\"size=\"5\"min=\"0\"max=\"255\"name=\"neoPxBright\"value=\"{neo_bright}\"required/></td></tr>\
-<tr><td>Network name (SSID): </td><td><input type=\"text\"size=\"30\"maxlength=\"30\"name=\"ssid\"value=\"{ssid}\"required/></td></tr>\
+<tr><td> Neopixel brightness: </td><td><input type=\"number\"size=\"5\"min=\"0\"max=\"255\"name=\"neoPxBright\"value=\"{neo_bright}\"required/></td></tr>\
+<tr><td><br></td></tr>\
+<tr><td>Network name(SSID): </td><td><input type =\"text\"size=\"30\"maxlength=\"30\"name=\"ssid\"value=\"{ssid}\"required/></td></tr>\
 <tr><td>Network password: </td><td><input type=\"password\"size=\"30\"maxlength=\"30\"name=\"pwd\"pattern=\"^$|.{{8,32}}\"value=\"{pwd}\"/></td></tr>\
-<tr><td>Use static IP: </td><td><input type=\"hidden\"id=\"staticIPHidden\"name=\"staticIP\"value=\"false\"{hidden}/><input type=\"checkbox\"id=\"staticIP\"name=\"staticIP\"value=\"true\"{checked}onchange=\"toggleStaticIPFields(this)\"/></td></tr>\
+<tr><td><br></td></tr>\
+<tr><td>Use static IP: </td><td><input type=\"hidden\"id=\"staticIPHidden\"name=\"staticIP\"value=\"false\"/><input id=\"staticIP\"type=\"checkbox\"name=\"staticIP\"value=\"true\"onchange=\"toggleStaticIPFields()\"{checked}/></td></tr>\
 <tr><td>Tally Light IP: </td><td>{ip_inputs}</td></tr>\
 <tr><td>Subnet mask: </td><td>{mask_inputs}</td></tr>\
 <tr><td>Gateway: </td><td>{gate_inputs}</td></tr>\
-<tr><td>ATEM switcher IP: </td><td>{atem_inputs}</td></tr>\
-<tr><td/><td><input type=\"submit\"value=\"Save Changes\"/></td></tr></table></form></body></html>",
+<tr><td><br></td></tr>\
+<tr><td>ATEM switcher IP: </td><td>{atem_inputs}</tr>\
+<tr><td><br></td></tr>\
+<tr><td/><td style=\"float: right;\"><input type=\"submit\"value=\"Save Changes\"/></td></tr></form>\
+<tr bgcolor=\"#cccccc\"style=\"font-size: .8em;\"><td colspan=\"3\"><p>&nbsp;Synthetic test page (not firmware output). <a href=\"https://example.invalid/\">about</a></p></td></tr>\
+</table></body></html>",
             ssid = self.ssid,
             signal = self.signal_dbm,
             static_text = if self.static_ip { "True" } else { "False" },
@@ -164,10 +180,10 @@ impl WebDevice {
             neo_status = options(&["First LED", "Last LED", "None"], self.neo_status),
             neo_bright = self.neo_bright,
             pwd = self.pwd,
-            ip_inputs = octets("tIP", "class=\"tIP\"", self.ip),
-            mask_inputs = octets("mask", "class=\"tIP\"", self.mask),
-            gate_inputs = octets("gate", "class=\"tIP\"", self.gate),
-            atem_inputs = octets("aIP", "", self.atem),
+            ip_inputs = octets("tIP", "tIP", self.ip),
+            mask_inputs = octets("mask", "tIP", self.mask),
+            gate_inputs = octets("gate", "tIP", self.gate),
+            atem_inputs = octets("aIP", "IP", self.atem),
         )
     }
 
@@ -403,6 +419,42 @@ async fn handle(mut stream: TcpStream, device: Arc<Mutex<WebDevice>>, saves: Arc
 mod tests {
     use super::*;
 
+    /// tally-config가 읽기 시험에 쓰는 합성 페이지(원본 v3.3.3 모양).
+    const TALLY_CONFIG_FIXTURE: &str =
+        include_str!("../../tally-config/tests/fixtures/settings_page_v3_2plus.html");
+
+    /// 시뮬레이터 페이지는 tally-config의 읽기 시험 fixture와 글자 하나까지 같은 모양이다.
+    /// 그래서 tally-config가 fixture를 읽으면 시뮬레이터 페이지도 읽는다.
+    #[test]
+    fn page_has_the_same_shape_as_the_tally_config_fixture() {
+        let mut device = WebDevice::new(
+            3,
+            Ipv4Addr::new(192, 168, 0, 53),
+            Ipv4Addr::new(192, 168, 0, 10),
+            "VisionHall-AP",
+            "fixture-pass-1234",
+        );
+        device.led_bright = 255;
+        device.neo_bright = 120;
+        device.signal_dbm = -58;
+        let fixture = TALLY_CONFIG_FIXTURE.trim_end();
+        assert_eq!(device.render(), fixture);
+
+        // 고정 IP를 끄면 체크박스의 `checked`만 빠지고 상태표가 False가 된다.
+        device.static_ip = false;
+        let dhcp = fixture
+            .replace(
+                "onchange=\"toggleStaticIPFields()\"checked/>",
+                "onchange=\"toggleStaticIPFields()\"/>",
+            )
+            .replace(
+                "<td colspan=\"2\">True</td>",
+                "<td colspan=\"2\">False</td>",
+            );
+        assert_ne!(dhcp, fixture);
+        assert_eq!(device.render(), dhcp);
+    }
+
     async fn get(addr: SocketAddr, request: &str) -> String {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream.write_all(request.as_bytes()).await.unwrap();
@@ -426,10 +478,17 @@ mod tests {
         let addr = web.addrs()[0];
         let page = get(addr, "GET / HTTP/1.1\r\nConnection: close\r\n\r\n").await;
         assert!(page.contains("name=\"tNo\"value=\"3\""));
-        assert!(page.contains("Signal strength:</td><td>-55 dBm"));
+        assert!(page.contains("Signal strength:</td><td colspan=\"2\">-55 dBm"));
+        // 실제 v3.3.3처럼 SSID 칸은 속성 이름과 `=` 사이에 빈칸이 있다.
+        assert!(page.contains("<input type =\"text\"size=\"30\"maxlength=\"30\"name=\"ssid\""));
+        // 엔진의 탈리 번호·신호 세기 읽기는 이 모양에서도 된다.
         assert_eq!(
             tallybridge_engine::probe::parse_signal_dbm(&page),
             Some(-55)
+        );
+        assert_eq!(
+            tallybridge_engine::probe::parse_tally_number(&page),
+            Some(3)
         );
 
         let body = "ssid=RackCase-AP&pwd=rack%2Bpass%265678&staticIP=true&tIP1=192&tIP2=168&tIP3=50&tIP4=53&aIP3=50";

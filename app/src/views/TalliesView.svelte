@@ -18,6 +18,10 @@
   import { app } from "../lib/state.svelte";
   import Banner from "../components/Banner.svelte";
   import WarnStrip from "../components/WarnStrip.svelte";
+  import IdentifyBanner from "../components/IdentifyBanner.svelte";
+  import IdentifyButton from "../components/IdentifyButton.svelte";
+  import { identifyRunning, isRestarting } from "../lib/tallyEdit";
+  import { pressIdentifyAll } from "../lib/identifyActions";
 
   const snap = $derived(app.snapshot!);
   const expected = $derived(expectedOf(app.ui));
@@ -54,6 +58,7 @@
 <h1>탈리 목록</h1>
 <p class="lead">접속한 탈리와 빠진 탈리를 확인합니다.</p>
 <WarnStrip skip={["missing", ...duplicates.map((n) => `dup-${n}`)]} />
+<IdentifyBanner />
 
 {#if missing.length > 0}
   <Banner kind="red" huge title="{missing.map((n) => camFull(app.ui, n)).join(', ')} 미접속">
@@ -62,7 +67,7 @@
 {/if}
 {#each duplicates as n (n)}
   <Banner kind="yellow" title="{camFull(app.ui, n)} 번호의 탈리가 2대 이상 접속해 있습니다">
-    {rows.filter((d) => d.tally_no === n && d.active_sessions > 0).map((d) => d.ip).join(", ")} 이(가) 같은 번호입니다. 같은 카메라의 불을 함께 켭니다. 의도한 것이 아니면 한 대의 탈리 번호를 바꾸세요.
+    {rows.filter((d) => d.tally_no === n && d.active_sessions > 0).map((d) => d.ip).join(", ")} 이(가) 같은 번호입니다. 같은 카메라의 불을 함께 켭니다. 의도한 것이 아니면 '탈리 설정'에서 한 대의 탈리 번호를 바꾸세요.
   </Banner>
 {/each}
 {#if summary.allConfirmed && duplicates.length === 0}
@@ -84,28 +89,33 @@
 
 <div class="spread" style="margin-top:28px;margin-bottom:12px">
   <h2 style="margin:0">탈리</h2>
-  <button class="btn" onclick={() => { app.moveView = "finder"; app.go("move"); }} data-help="find-tallies">탈리 찾기</button>
+  <div class="row" style="gap:8px">
+    <button class="btn" onclick={pressIdentifyAll} disabled={identifyRunning(snap) || !!snap.diag?.running || !rows.some((d) => d.active_sessions > 0 && d.tally_no !== null)} data-identify-all>차례로 모두 켜 보기</button>
+    <button class="btn" onclick={() => { app.moveView = "finder"; app.go("move"); }} data-help="find-tallies">탈리 찾기</button>
+  </div>
 </div>
 <div class="panel table" data-help="tally-table">
   <table>
     <thead>
-      <tr><th>탈리 번호</th><th>IP 주소</th><th>상태</th><th>신호 세기</th><th>마지막 수신</th><th>끊김 횟수</th></tr>
+      <tr><th>탈리 번호</th><th>IP 주소</th><th>상태</th><th>신호 세기</th><th>마지막 수신</th><th>끊김 횟수</th><th>실물 확인</th></tr>
     </thead>
     <tbody>
       {#each missing as n (n)}
-        <tr><td class="num">{camFull(app.ui, n)}</td><td>—</td><td><span class="state bad">미접속</span></td><td>—</td><td>—</td><td>—</td></tr>
+        <tr><td class="num">{camFull(app.ui, n)}</td><td>—</td><td><span class="state bad">미접속</span></td><td>—</td><td>—</td><td>—</td><td></td></tr>
       {/each}
       {#each rows as device (device.ip)}
         {@const online = device.active_sessions > 0}
         {@const signal = online ? signalOf(device, snap, app.history) : null}
         <tr data-tally-ip={device.ip}>
           <td class="num">
-            {device.tally_no ? camFull(app.ui, device.tally_no) : "번호 모름"}
+            {#if device.tally_no}{camFull(app.ui, device.tally_no)}{:else}<span data-number-pending>번호 확인 중</span>{/if}
             {#if device.tally_no && duplicates.includes(device.tally_no) && online}<span class="tag warn">번호 중복</span>{/if}
           </td>
           <td>{device.ip}</td>
           <td>
-            {#if !online}
+            {#if !online && isRestarting(snap, device)}
+              <span class="state warn">재시작 중(설정 저장)</span>
+            {:else if !online}
               <span class="state idle">접속 끊김</span>
             {:else if signal && signal.kind === "good"}
               <span class="state ok">접속 · 좋음</span>
@@ -117,16 +127,21 @@
           <td>{online && device.signal_dbm !== null ? `${device.signal_dbm} dBm` : "모름"}</td>
           <td>{ago(device.last_recv_age_ms)}</td>
           <td>{device.disconnect_count}회</td>
+          <td>{#if online}<IdentifyButton {device} />{/if}</td>
         </tr>
       {:else}
         {#if missing.length === 0}
-          <tr><td colspan="6" class="sub" data-tallies-empty>{hint.empty}</td></tr>
+          <tr><td colspan="7" class="sub" data-tallies-empty>{hint.empty}</td></tr>
         {/if}
       {/each}
     </tbody>
   </table>
 </div>
 <p class="sub small" style="margin-top:10px">{hint.footer}</p>
+<p class="sub small" style="margin-top:6px">
+  <b>불 켜 보기</b> = 그 번호의 탈리(번호가 같은 탈리가 여러 대면 그 탈리들 모두)에 초록 불을 약 4초 동안 깜빡여, 화면의 이 줄이 어느 실물인지 확인합니다. 빨강(송출)은 켜지 않고 ATEM에는 아무것도 보내지 않습니다. 송출·프리뷰 중인 탈리는 켜 볼 수 없습니다.
+  <b>번호 확인 중</b> = 탈리가 다시 접속해 번호를 다시 읽는 중입니다(송출 중이면 송출이 끝난 뒤 읽습니다). 이 동안에는 '미접속'으로 경고하지 않습니다.
+</p>
 <p class="sub small" style="margin-top:6px">
   <b>신호 약함</b> = 와이파이 세기가 {WEAK_SIGNAL_DBM} dBm보다 약함(탈리를 공유기 가까이로).
   <b>불안정</b> = {UNSTABLE_SILENCE_MS / 1000}초 넘게 응답이 없거나, 다시 보낸 횟수가 많거나, 최근에 끊김(세기는 괜찮아도 생길 수 있음).

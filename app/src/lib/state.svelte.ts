@@ -3,9 +3,14 @@ import { listen } from "@tauri-apps/api/event";
 import { api, errorText, isStale } from "./api";
 import { deviceKeyOf } from "./domain";
 import type { LinkSide } from "./link";
-import type { AppInfo, JobView, SiteView, Snapshot, UiView } from "./types";
+import { camFull } from "./domain";
+import { restartingFromMarks, updateRestartMarks, type RestartMark } from "./tallyEdit";
+import type { AppInfo, JobView, SiteView, Snapshot, TallyRead, UiView } from "./types";
 
-export type Screen = "main" | "tallies" | "mapping" | "network" | "link" | "move" | "settings" | "help";
+export type Screen = "main" | "tallies" | "tally-settings" | "mapping" | "network" | "link" | "move" | "settings" | "help";
+
+/** 밝기·번호를 정하는 창(탈리 설정·이름·번호 매핑 화면이 함께 연다). */
+export type DeviceDialog = { kind: "brightness"; ips: string[] } | { kind: "renumber"; ip: string };
 export type MoveView = "home" | "wizard" | "revert" | "recovery" | "check" | "finder";
 
 /** 도움말 따라하기: 실제 화면 위에 단계 카드와 강조 표시를 띄운다. */
@@ -16,7 +21,8 @@ export interface GuideState {
 
 export interface ConfirmRequest {
   title: string;
-  lines: string[];
+  /** 문장들. `{ bold }`는 굵게 보인다(재시작 경고 등). */
+  lines: (string | { bold: string })[];
   confirm: string;
   danger?: boolean;
   run: () => Promise<void> | void;
@@ -86,6 +92,18 @@ class AppState {
   guide = $state<GuideState | null>(null);
   /** 사용자가 "확인"을 누른 PC 주소 목록(이 목록이 그대로면 IP 바뀜 경고를 다시 띄우지 않는다). */
   ackedAddrs = $state<string | null>(null);
+  /** 탈리 설정: 탈리에서 읽은 밝기·번호(주소별 마지막 값). */
+  tallyReads = $state<TallyRead[]>([]);
+  /** 밝기 %(1~100) → 탈리 값 표(러스트가 tally-config 규칙으로 만든 것). 0번째가 1%. */
+  brightnessScale = $state<number[]>([]);
+  /** 열린 밝기·번호 창. */
+  deviceDialog = $state<DeviceDialog | null>(null);
+  /** 저장으로 재시작 중인 탈리(주소별 표시). 작업 화면을 닫거나 진행 상황을 더 읽지 않아도 시각·재접속으로 끝난다. */
+  private restartMarks: RestartMark[] = [];
+  /** 마지막으로 시작한 밝기·번호 되돌리기(같은 번호로 두 대 쓰기로 다시 미리보기할 때 쓴다). */
+  deviceRevert = $state<{ id: string; addresses: Record<number, string> } | null>(null);
+  /** 마지막으로 알린 불 켜 보기 끝(같은 것을 두 번 알리지 않는다). */
+  private identifyNoticed = 0;
   /** 탈리별 재전송·끊김 기록(불안정 판정용). */
   history = new Map<string, { at: number; resends: number; disconnects: number }[]>();
 
@@ -99,8 +117,11 @@ class AppState {
       this.setSnapshot(initial.snapshot);
       this.acceptUi(initial.ui);
       this.autostart = initial.autostart;
-      this.job = initial.job;
+      // 처음 받은 작업도 같은 길로(보내는 중이면 진행 상황을 읽기 시작한다).
+      this.setJob(initial.job);
       this.sites = await api.listSites();
+      this.brightnessScale = await api.brightnessScale().catch(() => []);
+      this.identifyNoticed = initial.snapshot.identify?.last?.at_unix_ms ?? 0;
       await listen<Snapshot>("tb:snapshot", (event) => this.setSnapshot(event.payload));
       this.ready = true;
     } catch (error) {
@@ -109,6 +130,9 @@ class AppState {
   }
 
   setSnapshot(snapshot: Snapshot) {
+    this.restartMarks = updateRestartMarks(this.restartMarks, this.job, snapshot, Date.now());
+    snapshot.restarting = restartingFromMarks(this.restartMarks);
+    this.noticeIdentify(snapshot);
     this.snapshot = snapshot;
     this.snapshotSeq += 1;
     this.recordHistory(snapshot);
@@ -164,6 +188,29 @@ class AppState {
     return ui.device_key === deviceKeyOf(this.snapshot) ? ui : null;
   }
 
+  /** 기기 설정 작업이 바뀌면 재시작 중인 탈리 표시를 바로 맞춘다(다음 스냅샷을 기다리지 않는다). */
+  private markRestarting() {
+    if (!this.snapshot) return;
+    this.restartMarks = updateRestartMarks(this.restartMarks, this.job, this.snapshot, Date.now());
+    this.snapshot.restarting = restartingFromMarks(this.restartMarks);
+  }
+
+  /** 불 켜 보기가 끝나면(차례로 모두가 진행 중이 아닐 때) 화면 아래에 한 번 알린다. */
+  private noticeIdentify(snapshot: Snapshot) {
+    const last = snapshot.identify?.last;
+    if (!last || last.at_unix_ms <= this.identifyNoticed) return;
+    this.identifyNoticed = last.at_unix_ms;
+    if (snapshot.identify?.sweep?.running || snapshot.identify?.active) return;
+    const name = camFull(this.ui, last.tally_no);
+    const text: Record<string, string> = {
+      completed: `${name} 불 켜 보기를 마쳤습니다`,
+      on_program: `${name}가 송출이 되어 불 켜 보기를 그만두었습니다`,
+      on_preview: `${name}가 프리뷰가 되어 불 켜 보기를 그만두었습니다`,
+      number_changed: `${name} 탈리의 번호를 다시 읽게 되어 불 켜 보기를 그만두었습니다`,
+    };
+    if (text[last.reason]) this.showToast(text[last.reason]!);
+  }
+
   private recordHistory(snapshot: Snapshot) {
     const now = Date.now();
     for (const device of snapshot.server.devices) {
@@ -202,11 +249,13 @@ class AppState {
 
   setJob(job: JobView | null) {
     this.job = job;
+    this.markRestarting();
     // 보내는 동안에는 진행 상황을 자주 읽는다.
     if (job?.busy && !this.jobTimer) {
       this.jobTimer = setInterval(async () => {
         const latest = await api.job().catch(() => null);
         this.job = latest;
+        this.markRestarting();
         if (!latest?.busy && this.jobTimer) {
           clearInterval(this.jobTimer);
           this.jobTimer = null;
@@ -218,6 +267,13 @@ class AppState {
   go(screen: Screen) {
     this.screen = screen;
     this.modal = null;
+  }
+
+  /** 기기 설정 작업 화면('탈리 설정')으로 간다. */
+  openDeviceJob(job: JobView) {
+    this.deviceDialog = null;
+    this.setJob(job);
+    this.go("tally-settings");
   }
 }
 
