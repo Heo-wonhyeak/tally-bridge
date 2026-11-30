@@ -3019,9 +3019,10 @@ mod tests {
     }
 
     /// 탈리 서버가 포트를 열지 못하게 해 둔 엔진(탈리 목록을 시험이 직접 채워도 서버가 덮어쓰지 않는다).
-    /// 포트를 쥔 소켓을 함께 돌려준다.
+    /// 포트를 쥔 소켓을 함께 돌려준다. 엔진은 기본 설정에서 전체 주소(0.0.0.0)에 바인드하므로 같은 전체
+    /// 주소로 쥔다(윈도우는 127.0.0.1과 0.0.0.0의 같은 포트 바인드가 함께 있는 것을 허용한다).
     fn engine_with_idle_tally_server() -> (Engine, std::net::UdpSocket) {
-        let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let held = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let mut options = options();
         options.tally_port = held.local_addr().unwrap().port();
         options.timings.bind_retry = Duration::from_secs(600);
