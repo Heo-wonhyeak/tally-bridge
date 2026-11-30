@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "atem-proto"
-version = "0.1.1"
+version = "0.2.0"
 
 [[package]]
 name = "atk"
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "tallybridge-app"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "keyring",
@@ -4099,7 +4099,7 @@ dependencies = [
 
 [[package]]
 name = "tallybridge-engine"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "atem-proto",
  "directories",
@@ -4117,7 +4117,7 @@ dependencies = [
 
 [[package]]
 name = "tallybridge-sim"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "atem-proto",
  "clap",
@@ -4132,7 +4132,7 @@ dependencies = [
 
 [[package]]
 name = "tallybridge-tally-config"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "directories",
  "serde",
@@ -4145,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "tallybridge-tally-lock"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "tokio",
 ]
